@@ -1,0 +1,6 @@
+rules:
+  artipacked:
+    ignore:
+      # The job commits the refreshed pins and pushes them to main with the
+      # checkout credentials, so they must persist.
+      - sync-release-pins.yml:38

@@ -1,4 +1,4 @@
-.PHONY: build check-targets test-tools release test test-verbose lint fmt fmt-check release-pins-check check ci clean run run-release install release-patch release-minor release-major
+.PHONY: build check-targets test-tools release test test-verbose lint lint-actions fmt fmt-check release-pins-check check ci clean run run-release install release-patch release-minor release-major
 
 # Build debug binary
 build:
@@ -34,6 +34,10 @@ test:
 # Run tests with output
 test-verbose:
 	cargo test --locked -- --nocapture --test-threads=1
+
+# Lint the GitHub Actions workflows at medium severity and above
+lint-actions:
+	uvx zizmor@1.33.1 --min-severity=medium .github/workflows/
 
 # Run clippy lints
 lint:
