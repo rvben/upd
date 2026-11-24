@@ -2,11 +2,11 @@
 
 # Build debug binary
 build:
-	cargo build
+	cargo build --locked
 
 # Compile every target, tests included, for TARGET (default: the host)
 check-targets:
-	cargo check --all-targets $(if $(TARGET),--target $(TARGET))
+	cargo check --locked --all-targets $(if $(TARGET),--target $(TARGET))
 
 # Install the tools the test suite needs beyond Rust; some integration tests
 # run uv. Every workflow that runs the suite runs this target, so none can
@@ -23,21 +23,21 @@ test-tools:
 
 # Build release binary
 release:
-	cargo build --release
+	cargo build --release --locked
 
 # Run all tests
 # Several registry tests intentionally exercise process-global credential and
 # index environment variables, so they must not race each other.
 test:
-	cargo test -- --test-threads=1
+	cargo test --locked -- --test-threads=1
 
 # Run tests with output
 test-verbose:
-	cargo test -- --nocapture --test-threads=1
+	cargo test --locked -- --nocapture --test-threads=1
 
 # Run clippy lints
 lint:
-	cargo clippy --all-targets -- -D warnings
+	cargo clippy --locked --all-targets -- -D warnings
 
 # Format code
 fmt:
@@ -65,7 +65,7 @@ clean:
 
 # Run debug build
 run:
-	cargo run
+	cargo run --locked
 
 # Run with arguments
 run-release:
@@ -73,7 +73,7 @@ run-release:
 
 # Install to ~/.cargo/bin
 install:
-	cargo install --path .
+	cargo install --locked --path .
 
 release-patch:
 	vership bump patch
