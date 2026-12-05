@@ -713,6 +713,13 @@ fn presentation_keeps_no_change_states_truthful() {
             "**No remediation needed.**",
         ),
         (
+            "accepted",
+            r#"{"summary":{"packages_checked":9,"vulnerabilities":0,"suppressed":1},"vulnerabilities":[],"fixes":[]}"#,
+            r#"{"summary":{"vulnerabilities":0,"suppressed":1},"vulnerabilities":[],"suppressed":[{"package":"example","id":"RUSTSEC-2026-9999","reason":"Maintenance review pending","expires":"2027-03-01"}]}"#,
+            "clean_no_change",
+            "### Accepted advisories",
+        ),
+        (
             "residual",
             r#"{"summary":{"packages_checked":9,"vulnerabilities":1,"vulnerable_packages":1},"vulnerabilities":[{"package":"example","version":"1.0.0","ecosystem":"npm","id":"GHSA-aaaa-bbbb-cccc","severity":"High","summary":"Test vulnerability"}],"fixes":[]}"#,
             r#"{"summary":{"vulnerabilities":1},"vulnerabilities":[{"package":"example","version":"1.0.0","ecosystem":"npm","id":"GHSA-aaaa-bbbb-cccc","severity":"High","summary":"Test vulnerability"}]}"#,
@@ -770,6 +777,18 @@ fn presentation_keeps_no_change_states_truthful() {
         assert!(body.contains(expected_copy), "body:\n{body}");
         assert!(!body.contains("**Ready for review.**"), "body:\n{body}");
         assert!(!body.contains("Complete remediation; fresh audit clean") || name == "clean");
+        assert_eq!(body.contains("### Accepted advisories"), name == "accepted");
+        if name == "accepted" {
+            assert!(body.contains("RUSTSEC-2026-9999"));
+            assert!(body.contains("Maintenance review pending"));
+            assert!(body.contains("2027-03-01"));
+            assert!(body.contains("they are not resolved"));
+            assert!(
+                fs::read_to_string(&fixture.summary)
+                    .unwrap()
+                    .contains("Explicitly accepted OSV advisory records: 1")
+            );
+        }
     }
 }
 

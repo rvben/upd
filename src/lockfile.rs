@@ -875,7 +875,29 @@ pub fn regenerate_lockfile(
     gate: Option<RefreshGate>,
     verbose: bool,
 ) -> Relock {
-    let dir = containing_dir(manifest_path);
+    let lock_path = containing_dir(manifest_path).join(lockfile_type.filename());
+    regenerate_at_lockfile(
+        manifest_path,
+        lockfile_type,
+        lock_path,
+        changed,
+        gate,
+        verbose,
+    )
+}
+
+/// Refresh the routed lockfile rather than assuming it is beside the manifest.
+/// Cargo runs at its workspace root while dependency specs are selected from
+/// the member whose declaration changed.
+pub(crate) fn regenerate_at_lockfile(
+    manifest_path: &Path,
+    lockfile_type: LockfileType,
+    lock_path: PathBuf,
+    changed: &[String],
+    gate: Option<RefreshGate>,
+    verbose: bool,
+) -> Relock {
+    let dir = containing_dir(&lock_path);
     let (tool, _) = lockfile_type.command(&[]);
     let version = match probe_in(tool, Some(dir)) {
         ToolProbe::Missing => {
@@ -891,7 +913,7 @@ pub fn regenerate_lockfile(
     };
     let (cmd, args) = match lockfile_type {
         LockfileType::CargoLock => {
-            let specs = cargo_update_specs(manifest_path, changed);
+            let specs = cargo_update_specs(manifest_path, &lock_path, changed);
             lockfile_type.command(&specs)
         }
         _ => lockfile_type.command_for(changed, version.as_deref()),
@@ -904,7 +926,6 @@ pub fn regenerate_lockfile(
 
     // `go.sum` records checksums for the versions `go.mod` already names, so
     // its refresh introduces no release of its own choosing.
-    let lock_path = dir.join(lockfile_type.filename());
     let gate = match gate.filter(|_| lockfile_type != LockfileType::GoSum) {
         Some(RefreshGate::Keep(gate)) => gate,
         Some(RefreshGate::Report(gate)) => {
@@ -951,7 +972,7 @@ pub fn regenerate_lockfile(
         gate,
         before: std::fs::read(&lock_path).ok(),
         snapshot: Snapshot::capture(std::slice::from_ref(&lock_path)),
-        lock_path,
+        lock_path: lock_path.clone(),
         plain,
         verbose,
     };
@@ -1446,15 +1467,14 @@ fn locked_entries_to_update<'a>(requirements: &[String], locked: &'a LockedCrate
 /// does not carry at all, with the entry the lockfile still records as a direct
 /// edge. Every other name stays bare, and so does one whose entry cannot be
 /// singled out, leaving cargo to report the ambiguity itself.
-fn cargo_update_specs(manifest_path: &Path, changed: &[String]) -> Vec<String> {
-    let dir = containing_dir(manifest_path);
+fn cargo_update_specs(manifest_path: &Path, lock_path: &Path, changed: &[String]) -> Vec<String> {
     let manifest = std::fs::read_to_string(manifest_path)
         .ok()
         .and_then(|text| text.parse::<toml::Table>().ok());
     let owner = manifest
         .as_ref()
         .and_then(|doc| doc.get("package")?.get("name")?.as_str());
-    let locked = locked_versions(&dir.join("Cargo.lock"), owner);
+    let locked = locked_versions(lock_path, owner);
 
     changed
         .iter()
@@ -1742,7 +1762,11 @@ version = "2.0.18"
         let manifest = dir.path().join("Cargo.toml");
         fs::write(&manifest, manifest_body).unwrap();
         fs::write(dir.path().join("Cargo.lock"), lock_body).unwrap();
-        cargo_update_specs(&manifest, &["serde".to_string(), "thiserror".to_string()])
+        cargo_update_specs(
+            &manifest,
+            &dir.path().join("Cargo.lock"),
+            &["serde".to_string(), "thiserror".to_string()],
+        )
     }
 
     #[test]

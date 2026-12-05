@@ -8,7 +8,7 @@ use crate::fix::uv::write_uv_constraint_floor;
 use crate::fix::{FixKind, FixTarget, FloorWriteOutcome, NpmOverrideForm};
 use crate::lockfile::{
     LockfileType, RegenOutcome, RestoreFailure, Snapshot, cargo_update_precise, containing_dir,
-    detect_lockfiles, regenerate_lockfile, regenerate_lockfiles,
+    detect_lockfiles, regenerate_at_lockfile, regenerate_lockfile, regenerate_lockfiles,
 };
 use crate::lockgate::{GateReport, GateStatus, RefreshGate};
 use crate::lockscan::cargo::scan_cargo_lock;
@@ -496,6 +496,12 @@ fn apply_edit_group(
 
     let has_floor = targets.iter().any(|t| t.kind != FixKind::ManifestEdit);
     let has_manifest_edit = targets.iter().any(|t| t.kind == FixKind::ManifestEdit);
+    let workspace_cargo_lock = lockfile.as_ref().filter(|lock| {
+        has_manifest_edit
+            && path.file_name().is_some_and(|name| name == "Cargo.toml")
+            && lockfile_type_for(lock) == Some(LockfileType::CargoLock)
+            && containing_dir(lock) != containing_dir(&path)
+    });
     let relock_enabled = if has_floor {
         opts.relock_floors
     } else {
@@ -608,7 +614,7 @@ fn apply_edit_group(
                 .is_some_and(|lock| vulnerable_still_locked(lock, &pairs));
             if any_would_write || still_locked {
                 if has_manifest_edit {
-                    if !detect_lockfiles(&path).is_empty() {
+                    if workspace_cargo_lock.is_some() || !detect_lockfiles(&path).is_empty() {
                         notes.push(format!(
                             "{}: would regenerate lockfiles",
                             filename_of(&path)
@@ -653,7 +659,23 @@ fn apply_edit_group(
     // Kept only if the group stands: a rolled-back relock leaves no refreshed
     // lockfile to check.
     let mut relock_gates: Vec<GateReport> = Vec::new();
-    let relock_result: Result<(), String> = if has_manifest_edit {
+    let relock_result: Result<(), String> = if let Some(lock) = workspace_cargo_lock {
+        let relock = regenerate_at_lockfile(
+            &path,
+            LockfileType::CargoLock,
+            lock.clone(),
+            &changed,
+            gate,
+            opts.verbose,
+        );
+        relock_gates.extend(relock.gate);
+        match relock.outcome {
+            RegenOutcome::Ok(_) => Ok(()),
+            other => Err(other
+                .error_message()
+                .unwrap_or_else(|| "relock failed".to_string())),
+        }
+    } else if has_manifest_edit {
         let mut result = regenerate_lockfiles(&path, &changed, gate, opts.verbose);
         relock_gates.append(&mut result.gates);
         if result.no_lockfiles {
@@ -1394,6 +1416,97 @@ mod tests {
         let changed = changed_packages(&items, Some(&cargo_lock));
 
         assert!(changed.is_empty(), "{changed:?}");
+    }
+
+    #[test]
+    fn member_manifest_edit_refreshes_the_routed_cargo_workspace_lock() {
+        check_member_manifest_relock(false);
+    }
+
+    #[test]
+    fn member_manifest_relock_failure_restores_the_member_and_root_lock() {
+        check_member_manifest_relock(true);
+    }
+
+    fn check_member_manifest_relock(fail: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("member/src")).unwrap();
+        std::fs::create_dir_all(root.join("dep/src")).unwrap();
+        std::fs::create_dir_all(root.join(".cargo")).unwrap();
+        write(
+            root,
+            "Cargo.toml",
+            "[workspace]\nresolver = \"2\"\nmembers = [\"member\"]\nexclude = [\"dep\"]\n",
+        );
+        write(
+            &root.join(".cargo"),
+            "config.toml",
+            "[net]\noffline = true\n",
+        );
+        write(&root.join("member/src"), "lib.rs", "");
+        write(&root.join("dep/src"), "lib.rs", "");
+        write(
+            &root.join("dep"),
+            "Cargo.toml",
+            "[package]\nname = \"alpha\"\nversion = \"1.5.0\"\nedition = \"2021\"\n",
+        );
+        let member = write(
+            &root.join("member"),
+            "Cargo.toml",
+            "[package]\nname = \"member\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nalpha = \"1.0.0\"\n",
+        );
+        let lock = write(
+            root,
+            "Cargo.lock",
+            "version = 3\n\n[[package]]\nname = \"alpha\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"member\"\nversion = \"0.1.0\"\ndependencies = [\"alpha\"]\n",
+        );
+        let mut target = manifest_edit_target("alpha", "1.0.0", "1.5.0", "1.0.0", member.clone());
+        target.lockfile = Some(lock.clone());
+        let opts = FixApplyOptions {
+            dry_run: false,
+            relock_manifests: true,
+            relock_floors: true,
+            verbose: false,
+            gates: HashMap::new(),
+        };
+        let manifest_before = std::fs::read(&member).unwrap();
+        let lock_before = std::fs::read(&lock).unwrap();
+        // Resolve the replacement from a local path, allowing Cargo to exercise
+        // the real workspace relock without contacting a registry.
+        let edit = |path: &Path, _: FileType, _: &[&FixTarget]| -> anyhow::Result<bool> {
+            let text = std::fs::read_to_string(path)?;
+            std::fs::write(
+                path,
+                text.replace(
+                    "alpha = \"1.0.0\"",
+                    if fail {
+                        "alpha = { path = \"../missing\", version = \"1.5.0\" }"
+                    } else {
+                        "alpha = { path = \"../dep\", version = \"1.5.0\" }"
+                    },
+                ),
+            )?;
+            Ok(true)
+        };
+        let report = apply_fix_targets(vec![target], &opts, &edit);
+        if fail {
+            assert_eq!(report.outcomes[0].status, FixStatus::RolledBack);
+            assert_eq!(std::fs::read(&member).unwrap(), manifest_before);
+            assert_eq!(std::fs::read(&lock).unwrap(), lock_before);
+            assert!(!root.join("member/Cargo.lock").exists());
+            return;
+        }
+        assert_eq!(
+            report.outcomes[0].status,
+            FixStatus::Applied,
+            "{:?}",
+            report.outcomes[0].error
+        );
+        let contents = std::fs::read_to_string(&lock).unwrap();
+        assert!(contents.contains("version = \"1.5.0\""), "{contents}");
+        assert!(!contents.contains("version = \"1.0.0\""), "{contents}");
+        assert!(!root.join("member/Cargo.lock").exists());
     }
 
     #[test]

@@ -545,6 +545,12 @@ jobs:
                 changed_paths: $changed_paths,
                 issues: $issues,
                 remaining_issues: $remaining,
+                accepted_advisories: [($post[0].suppressed // [])[] | {
+                  id: (.id | clean(80)),
+                  package: (.package | clean(160)),
+                  reason: (.reason | clean(240)),
+                  expires: (.expires | clean(24))
+                }],
                 fixes: $fixes
               }
             | .pull_request_title = (
@@ -613,7 +619,7 @@ jobs:
               end;
             def header:
               if .disposition == "clean_no_change" then
-                "> [!NOTE]\n> **No remediation needed.** A complete, fresh audit found no remaining advisory records and upd made no repository changes."
+                "> [!NOTE]\n> **No remediation needed.** A complete, fresh audit found no unresolved advisory records and upd made no repository changes."
               elif .disposition == "residual_no_change" then
                 "> [!WARNING]\n> **No safe automated fix available.** A complete, fresh audit still found \(.raw_advisory_records_after) OSV advisory \(plural(.raw_advisory_records_after; "record"; "records")), and upd made no repository changes."
               elif .disposition == "partial_changed" then
@@ -628,11 +634,11 @@ jobs:
                    else
                      "\(.underlying_vulnerabilities_before) \(plural(.underlying_vulnerabilities_before; "vulnerability"; "vulnerabilities"))"
                    end) as $finding_summary
-                | "> [!IMPORTANT]\n> **Ready for review.** upd resolved \($finding_summary) in \(.packages | length) \(plural((.packages | length); "package"; "packages")). A fresh audit found no remaining advisory records."
+                | "> [!IMPORTANT]\n> **Ready for review.** upd resolved \($finding_summary) in \(.packages | length) \(plural((.packages | length); "package"; "packages")). A fresh audit found no unresolved advisory records."
               end;
             def overview:
               "| | |\n|---|---|\n" +
-              "| **Result** | \(if .disposition == "partial_changed" then "Partial remediation; manual follow-up required" elif .disposition == "residual_no_change" then "Finding remains; no safe automated change" elif .disposition == "clean_no_change" then "Already clean; no repository change" else "Complete remediation; fresh audit clean" end) |\n" +
+              "| **Result** | \(if .disposition == "partial_changed" then "Partial remediation; manual follow-up required" elif .disposition == "residual_no_change" then "Finding remains; no safe automated change" elif .disposition == "clean_no_change" then (if (.accepted_advisories | length) > 0 then "No unresolved findings; accepted advisories remain" else "Already clean; no repository change" end) elif (.accepted_advisories | length) > 0 then "Complete remediation of unresolved findings; accepted advisories remain" else "Complete remediation; fresh audit clean" end) |\n" +
               "| **Scope** | \(path_scope) |\n" +
               "| **Validation** | Repository command passed · diff check passed · fresh uncached audit complete |\n" +
               "| **Merge** | \(if (.auto_merge_requested and .auto_merge_eligible) then "Auto-merge requested · repository requirements still control readiness" elif .auto_merge_requested and .disposition == "clean_changed" then "Auto-merge off · potentially breaking or unclassified changes require manual review" else "Auto-merge off · repository checks still control readiness" end) |";
@@ -643,7 +649,9 @@ jobs:
               (if (.issues | length) > 5 then "\n\n_\(.issues | length - 5) more underlying vulnerabilities are preserved in the evidence artifact._" else "" end);
             def changes:
               "### What changed\n\n" +
-              (if (.fixes | length) == 0 then
+              (if (.changed_paths | length) == 0 then
+                 "No repository files changed."
+               elif (.fixes | length) == 0 then
                  "upd produced a validated dependency-graph change; exact patch details are preserved in the evidence artifact."
                else
                  "| Package | Before | After | File |\n|---|---:|---:|---|\n" +
@@ -657,6 +665,14 @@ jobs:
                 (.remaining_issues[:10] | map(issue_line) | join("\n\n")) +
                 (if (.remaining_issues | length) > 10 then "\n\n_\(.remaining_issues | length - 10) more remaining vulnerabilities are preserved in the evidence artifact._" else "" end)
               end;
+            def accepted:
+              if (.accepted_advisories | length) == 0 then ""
+              else
+                "\n\n### Accepted advisories\n\n" +
+                "Repository policy explicitly accepts \(.accepted_advisories | length) advisory record(s); they are not resolved.\n\n" +
+                (.accepted_advisories[:10] | map("- \(.id | md) in \(.package | code): \(.reason | md) (expires: \(if .expires == "" then "not set" else .expires | md end))") | join("\n")) +
+                (if (.accepted_advisories | length) > 10 then "\n\nFull accepted advisories are retained in the evidence artifact." else "" end)
+              end;
             def evidence:
               "<details>\n<summary><strong>Audit evidence</strong></summary>\n\n" +
               "- Packages checked: \(.packages_checked)\n" +
@@ -665,7 +681,7 @@ jobs:
               "- Changed-path allowlist enforced\n" +
               "- Full JSON reports, presentation model, metadata, and patch retained in the workflow artifact\n\n" +
               "</details>";
-            header + "\n\n" + overview + "\n\n" + why + "\n\n" + changes + remaining + "\n\n" + evidence +
+            header + "\n\n" + overview + "\n\n" + why + "\n\n" + changes + remaining + accepted + "\n\n" + evidence +
             "\n\n> [!NOTE]\n> upd\u2019s own validation passed. Review the repository checks on this pull request before merging." +
             "\n\n---\nGenerated by [upd](https://github.com/rvben/upd) from a complete, uncached OSV audit."
           ' "$REPORT_DIR/presentation.json" > "$REPORT_DIR/pull-request.md"
@@ -691,6 +707,7 @@ jobs:
             echo "- Disposition: $disposition"
             echo "- Changed: $changed"
             echo "- Residual OSV advisory records: $residual"
+            echo "- Explicitly accepted OSV advisory records: $(jq --raw-output '.accepted_advisories | length' "$REPORT_DIR/presentation.json")"
             echo "- Base: $base_sha"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -959,7 +976,7 @@ jobs:
               pr_url="$(jq --raw-output '.[0].url' <<< "$pr_list")"
               gh pr close "$pr_number" \
                 --repo "$GITHUB_REPOSITORY" \
-                --comment "Closing because a complete, uncached upd audit found no remaining vulnerabilities."
+                --comment "Closing because a complete, uncached upd audit found no unresolved vulnerabilities. Explicitly accepted advisories, if any, remain in the audit evidence."
               echo "Closed obsolete security remediation pull request: $pr_url" >> "$summary_file"
             fi
             if [[ -n "$expected_remote_sha" ]]; then
