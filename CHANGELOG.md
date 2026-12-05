@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.9](https://github.com/rvben/upd/compare/v0.18.8...v0.18.9) - 2026-12-05
+
+### Fixed
+
+- relock Cargo workspace members and report accepted advisories ([98be6bd](https://github.com/rvben/upd/commit/98be6bd276e7adb8eecca18c3ab2637ad9120c7f))
+
 ## [0.18.8](https://github.com/rvben/upd/compare/v0.18.7...v0.18.8) - 2026-11-26
 
 ### Added
