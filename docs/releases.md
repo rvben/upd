@@ -22,12 +22,12 @@ advance. The tag starts the release workflow.
 The workflow validates that the tag matches the package version, builds and
 attests every platform archive, publishes crates.io, PyPI, and the GitHub
 release, and verifies the release artifacts. It then generates
-`release-pins.json` from the exact archive bytes and checksum sidecars. A
-verified, force-with-lease-protected commit updates the manifest, GitLab
-component, and documentation together on `main`. GitHub workflows resolve their
-default binary from the manifest, so the release bot never needs permission to
-rewrite executable workflow files. The workflow publishes the commit only
-after the generated tree passes `make check` and workflow validation.
+`release-pins.json` from the exact archive bytes and checksum sidecars. After
+the generated tree passes `make check` and workflow validation, the release bot
+opens a pull request updating the manifest, GitLab component, and documentation.
+Approve the pull request workflows, review the changes, and merge once required
+checks pass. Consumers pick up the verified binary when the manifest reaches
+`main`.
 
 ## Retry release-pin synchronization
 
@@ -35,8 +35,7 @@ Publishing and pin synchronization are separate recovery domains. If packages
 or release assets were published successfully but the pin job failed, do not
 create another release. Run **Synchronize release pins** manually with the
 existing `vX.Y.Z` tag. The job is idempotent, refuses downgrades, verifies that
-the tag is an ancestor of `main`, and safely updates `main` with
-force-with-lease.
+the tag is an ancestor of `main`, and reuses the open proposal when the base and generated files match.
 
 If the release failed before any release, artifact, package, checksum, or
 attestation became public, follow the repository's failed-release policy and

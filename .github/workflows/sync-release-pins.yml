@@ -21,6 +21,7 @@ on:
 permissions:
   attestations: read
   contents: write
+  pull-requests: write
 
 concurrency:
   group: release-pins-${{ github.repository }}
@@ -161,7 +162,7 @@ jobs:
             .github/workflows/sync-release-pins.yml
           git diff --check
 
-      - name: Publish verified pins to main
+      - name: Propose verified pins
         if: steps.synchronize.outputs.changed == 'true'
         run: |
           set -euo pipefail
@@ -174,13 +175,30 @@ jobs:
             docs/github-actions.md \
             docs/gitlab.md
           git commit -m "chore(release): refresh integration pins for ${VERSION}"
-          expected_main_sha="$(git rev-parse refs/remotes/origin/main)"
-          git push origin HEAD:refs/heads/main \
-            "--force-with-lease=refs/heads/main:${expected_main_sha}"
-          echo "Published verified release pins directly to main." \
-            >> "$GITHUB_STEP_SUMMARY"
+          base=$(git rev-parse HEAD^)
+          branch="automation/release-pins/$VERSION"
+          existing=$(git ls-remote --heads origin "refs/heads/$branch")
+          if [[ -z "$existing" ]]; then
+            git push origin "HEAD:refs/heads/$branch"
+          else
+            git fetch --no-tags origin "refs/heads/$branch"
+            previous_base=$(git show -s --format=%P FETCH_HEAD)
+            git merge-base --is-ancestor "$previous_base" "$base"
+            if ! cmp -s <(git diff --binary "$previous_base" FETCH_HEAD) <(git diff --binary "$base" HEAD); then
+              echo "The existing release proposal differs from the verified changes. Review its branch before retrying." >&2
+              exit 1
+            fi
+          fi
+          url=$(gh pr list --base main --head "$branch" --state open --json url --jq '.[0].url // empty')
+          if [[ -z "$url" ]]; then
+            url=$(gh pr create --base main --head "$branch" \
+              --title "chore(release): refresh integration pins for $VERSION" \
+              --body "Updates integration defaults to the verified $VERSION release archives and container image. Approve the required workflows and review the generated changes before merging.")
+          fi
+          echo "Verified integration pins await review at $url" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Verify main contains the requested pins
+        if: steps.synchronize.outputs.changed != 'true'
         run: |
           set -euo pipefail
           git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
