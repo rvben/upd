@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.10](https://github.com/rvben/upd/compare/v0.18.9...v0.18.10) - 2026-12-06
+
+### Fixed
+
+- update Python build requirements and handle npm deprecation flags ([0afd25e](https://github.com/rvben/upd/commit/0afd25e3ac06cab9d23cf83d5327517c74252d88))
+- **release**: propose verified integration pins through a pull request ([10b9a7c](https://github.com/rvben/upd/commit/10b9a7cc490ee7d68f54f2a042491fbeaeeefcb0))
+
 ## [0.18.9](https://github.com/rvben/upd/compare/v0.18.8...v0.18.9) - 2026-12-05
 
 ### Fixed
