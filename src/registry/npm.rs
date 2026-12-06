@@ -50,7 +50,23 @@ struct DistTags {
 #[derive(Debug, Clone, Deserialize)]
 struct NpmVersionMetaDe {
     #[serde(default)]
-    deprecated: Option<String>,
+    deprecated: Option<Deprecation>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum Deprecation {
+    Flag(bool),
+    Message(String),
+}
+
+impl Deprecation {
+    fn is_deprecated(&self) -> bool {
+        match self {
+            Self::Flag(flag) => *flag,
+            Self::Message(message) => !message.is_empty(),
+        }
+    }
 }
 
 /// Full npm package metadata, used for `list_versions`.
@@ -604,7 +620,10 @@ impl Registry for NpmRegistry {
 
         let mut out = Vec::new();
         for (ver, v_meta) in meta.versions.iter() {
-            let yanked = v_meta.deprecated.as_deref().is_some_and(|s| !s.is_empty());
+            let yanked = v_meta
+                .deprecated
+                .as_ref()
+                .is_some_and(Deprecation::is_deprecated);
             let published_at = meta
                 .time
                 .get(ver)
@@ -906,9 +925,9 @@ mod tests {
               "name": "lodash",
               "dist-tags": {"latest": "4.17.21"},
               "versions": {
-                "4.17.20": {"version": "4.17.20"},
+                "4.17.20": {"version": "4.17.20", "deprecated": false},
                 "4.17.21": {"version": "4.17.21", "deprecated": "use later version"},
-                "5.0.0-rc.1": {"version": "5.0.0-rc.1"}
+                "5.0.0-rc.1": {"version": "5.0.0-rc.1", "deprecated": true}
               },
               "time": {
                 "created": "2010-01-01T00:00:00.000Z",
@@ -943,6 +962,7 @@ mod tests {
 
         let rc = versions.iter().find(|v| v.version == "5.0.0-rc.1").unwrap();
         assert!(rc.prerelease, "pre-release version should be flagged");
+        assert!(rc.yanked);
         assert!(
             rc.published_at.is_some(),
             "5.0.0-rc.1 timestamp should parse"

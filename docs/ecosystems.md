@@ -51,7 +51,7 @@ manifests declare. See [Audit](audit.md).
 - `uv.lock` and `poetry.lock`: read for audit; refreshed by the package manager
   under `--lock`, rather than rewritten directly by ordinary updates
 
-In addition to project dependencies, optional dependencies, and dependency
+In addition to build requirements in `build-system.requires`, project dependencies, optional dependencies, and dependency
 groups, `pyproject.toml` updates cover string requirements in
 `tool.uv.constraint-dependencies`, `tool.uv.build-constraint-dependencies`,
 `tool.uv.override-dependencies`, and `tool.uv.dev-dependencies`. Their existing

@@ -1286,10 +1286,7 @@ impl PyProjectUpdater {
             if let Some(item) = array.get_mut(i) {
                 // Preserve the original decoration (prefix/suffix whitespace and comments)
                 if let Value::String(formatted) = item {
-                    let decor = formatted.decor().clone();
-                    let mut new_formatted = Formatted::new(updated);
-                    *new_formatted.decor_mut() = decor;
-                    *formatted = new_formatted;
+                    replace_string_value(formatted, updated);
                 } else {
                     *item = Value::from(updated);
                 }
@@ -2235,16 +2232,19 @@ impl PyProjectLineIndex {
             };
 
             match section {
-                "project" => {
+                "project" | "build-system" => {
                     if let Some((key, value)) = PyProjectUpdater::assignment_parts(line)
-                        && key == "dependencies"
+                        && matches!(
+                            (section, key.as_str()),
+                            ("project", "dependencies") | ("build-system", "requires")
+                        )
                     {
                         let brackets = Self::count_structural_array_brackets(value);
                         if brackets.opening == 0 {
                             continue;
                         }
 
-                        let section_path = "project.dependencies".to_string();
+                        let section_path = format!("{section}.{key}");
                         let mut table_depth = 0;
                         Self::record_dependency_literals(
                             &mut index,
@@ -2400,17 +2400,18 @@ impl Updater for PyProjectUpdater {
         );
         let effective_registry = &python_registry;
 
-        // Update project dependencies in section or inline-table spelling.
-        if let Some(deps) = array_at(&mut doc, &["project", "dependencies"]) {
-            self.update_array_deps(
-                deps,
-                effective_registry,
-                &mut result,
-                &manifest,
-                "project.dependencies",
-                &options,
-            )
-            .await;
+        for (table, key) in [("project", "dependencies"), ("build-system", "requires")] {
+            if let Some(deps) = array_at(&mut doc, &[table, key]) {
+                self.update_array_deps(
+                    deps,
+                    effective_registry,
+                    &mut result,
+                    &manifest,
+                    &format!("{table}.{key}"),
+                    &options,
+                )
+                .await;
+            }
         }
 
         for key in keys_at(&doc, &["project", "optional-dependencies"]) {
@@ -2568,12 +2569,17 @@ impl Updater for PyProjectUpdater {
 
         // Constraints and overrides do not install packages. Including them in
         // manifest occurrences would suppress lock-only audit remediation.
-        for key in ["dev-dependencies"] {
-            if let Some(array) = item_at(&doc, &["tool", "uv", key]).and_then(Item::as_array) {
+        for (path, section) in [
+            (
+                &["tool", "uv", "dev-dependencies"][..],
+                "tool.uv.dev-dependencies",
+            ),
+            (&["build-system", "requires"][..], "build-system.requires"),
+        ] {
+            if let Some(array) = item_at(&doc, path).and_then(Item::as_array) {
                 for value in array.iter().filter_map(Value::as_str) {
                     if let Some(parsed) = self.parse_dependency(value) {
-                        let line_number =
-                            line_index.line_for(&format!("tool.uv.{key}"), &parsed.package);
+                        let line_number = line_index.line_for(section, &parsed.package);
                         let has_upper_bound = !Self::is_simple_constraint(&parsed.full_constraint);
                         deps.push(
                             ParsedDependency::new(parsed.package, parsed.version, line_number)
@@ -2805,6 +2811,27 @@ dev = [
     }
 
     // Integration tests using MockRegistry and temp files
+
+    #[tokio::test]
+    async fn build_backend_requirements_are_discovered_and_updated() {
+        let file = NamedTempFile::with_suffix(".toml").unwrap();
+        let original = "[build-system]\nrequires = [\n  'maturin==1.14.1', # wheel builder\n]\nbuild-backend = 'maturin'\n";
+        std::fs::write(file.path(), original).unwrap();
+        let updater = PyProjectUpdater::new();
+        let deps = updater.parse_dependencies(file.path()).unwrap();
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].line_number, Some(3));
+        let registry = MockRegistry::new("PyPI").with_version("maturin", "1.16.0");
+        let result = updater
+            .update(file.path(), &registry, UpdateOptions::new(false, false))
+            .await
+            .unwrap();
+        assert_eq!(result.updated.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(file.path()).unwrap(),
+            original.replace("1.14.1", "1.16.0")
+        );
+    }
 
     #[tokio::test]
     async fn test_update_pyproject_pep621() {
