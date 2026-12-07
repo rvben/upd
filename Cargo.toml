@@ -34,7 +34,7 @@ path = "src/bin/upd-cli.rs"
 
 [dependencies]
 # CLI
-clap = { version = "4.6.9", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive"] }
 
 # Async runtime + HTTP
 tokio = { version = "1.54.1", features = ["full"] }
@@ -42,9 +42,9 @@ reqwest = { version = "0.13.5", default-features = false, features = ["json", "f
 
 # Serialization
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 toml = "1.2"
-toml_edit = "0.25.20"
+toml_edit = "0.25.21"
 quick-xml = { version = "0.41", features = ["serialize"] }
 
 # Version parsing
@@ -78,7 +78,7 @@ jiff = "0.2"
 saphyr-parser = "0.0.12"
 hmac = "0.13"
 sha2 = "0.11"
-zip = { version = "9.8.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
 wiremock = "0.6"
