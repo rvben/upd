@@ -127,8 +127,8 @@ jobs:
   build:
     name: Build ${{ matrix.target }}
     needs: [metadata, test]
-    # Guard: self-hosted runners only execute on trusted events (tag push,
-    # workflow_dispatch). Fork PRs must never dispatch jobs to self-hosted.
+    # Guard: release builds only run on trusted events (tag push,
+    # workflow_dispatch), never for pull requests.
     if: github.event_name != 'pull_request'
     strategy:
       matrix:
@@ -237,8 +237,7 @@ jobs:
           path: target/wheels/*
           name: wheel-${{ matrix.target }}
           if-no-files-found: error
-          # Wheels are ZIP archives already; avoid recompression and the same
-          # self-hosted runner upload stall guarded against below.
+          # Wheels are ZIP archives already; avoid recompression.
           compression-level: 0
 
       - name: Upload release archives
@@ -249,9 +248,7 @@ jobs:
             upd-*-${{ matrix.target }}.zip*
           name: release-${{ matrix.target }}
           if-no-files-found: error
-          # Archives are already compressed. Recompressing them can leave the
-          # self-hosted macOS runner without upload progress long enough for
-          # upload-artifact's five-minute stall detector to abort the job.
+          # Archives are already compressed; avoid recompression.
           compression-level: 0
 
   sdist:
