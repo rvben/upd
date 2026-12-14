@@ -3,15 +3,17 @@
 //! This module provides functionality to find the highest version of each package
 //! used across multiple dependency files and update all occurrences to that version.
 
+use crate::registry::docker::TagPattern;
 use crate::updater::{
     AnnotatedUpdater, CargoTomlUpdater, CsprojUpdater, DockerUpdater, FileType, GemfileUpdater,
     GithubActionsUpdater, GoModUpdater, Lang, MiseUpdater, PackageJsonUpdater, ParseWarnings,
     ParsedDependency, PreCommitUpdater, PyProjectUpdater, RegistryRoute, RequirementsUpdater,
     TerraformUpdater, Updater,
 };
+use crate::version::compare::compare_loose;
 use crate::version::{TagVersion, is_stable_pep440};
 use anyhow::Result;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -209,7 +211,14 @@ pub fn find_alignments(
 ) -> AlignResult {
     let mut result = AlignResult::default();
 
-    for ((package_name, lang), occurrences) in packages {
+    let groups = packages
+        .into_iter()
+        .flat_map(|((name, lang), occurrences)| {
+            by_channel(occurrences, lang)
+                .into_iter()
+                .map(move |occurrences| (name.clone(), lang, occurrences))
+        });
+    for (package_name, lang, occurrences) in groups {
         // Annotated lines carry their own per-line source; two lines that share a
         // package name may resolve against different registries, so aligning them
         // would write one ecosystem's release into another's pin.
@@ -243,11 +252,29 @@ pub fn find_alignments(
     }
 
     // Sort by package name for consistent output
-    result
-        .packages
-        .sort_by(|a, b| a.package_name.cmp(&b.package_name));
+    result.packages.sort_by(|a, b| {
+        (&a.package_name, &a.highest_version).cmp(&(&b.package_name, &b.highest_version))
+    });
 
     result
+}
+
+/// Split the occurrences of one image by tag variant. `1.25` and `1.24-alpine`
+/// name different builds, so neither can be raised to the other. Every other
+/// ecosystem has one line of versions per package.
+fn by_channel(occurrences: Vec<PackageOccurrence>, lang: Lang) -> Vec<Vec<PackageOccurrence>> {
+    if lang != Lang::Docker {
+        return vec![occurrences];
+    }
+    let mut channels: BTreeMap<(String, String), Vec<PackageOccurrence>> = BTreeMap::new();
+    for occurrence in occurrences {
+        let channel = TagPattern::parse(&occurrence.version).map_or_else(
+            || (String::new(), occurrence.version.clone()),
+            |tag| (tag.prefix, tag.suffix),
+        );
+        channels.entry(channel).or_default().push(occurrence);
+    }
+    channels.into_values().collect()
 }
 
 /// Find the highest stable version among occurrences
@@ -429,7 +456,7 @@ fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
     // Fallback for N-segment tags and other loose version strings.
     match (TagVersion::parse(clean_a), TagVersion::parse(clean_b)) {
         (Some(ta), Some(tb)) => ta.cmp(&tb),
-        _ => clean_a.cmp(clean_b),
+        _ => compare_loose(clean_a, clean_b),
     }
 }
 
@@ -1154,5 +1181,49 @@ click = "^8.1.0"
             result.packages
         );
         assert_eq!(result.misaligned_count, 0);
+    }
+
+    #[test]
+    fn image_variants_are_aligned_apart_from_each_other() {
+        let image = |version: &str| PackageOccurrence {
+            file_type: FileType::Dockerfile,
+            version: version.to_string(),
+            original_name: "nginx".to_string(),
+            ..Default::default()
+        };
+        let packages = HashMap::from([(
+            ("nginx".to_string(), Lang::Docker),
+            ["1.24-alpine", "1.25.3-alpine", "1.27", "1.26"]
+                .map(image)
+                .to_vec(),
+        )]);
+        let result = find_alignments(packages, false);
+        let raised: Vec<(&str, &str)> = result
+            .packages
+            .iter()
+            .flat_map(|package| {
+                package
+                    .misaligned_occurrences()
+                    .into_iter()
+                    .map(|o| (o.version.as_str(), package.highest_version.as_str()))
+            })
+            .collect();
+        assert_eq!(raised, [("1.24-alpine", "1.25.3-alpine"), ("1.26", "1.27")]);
+    }
+
+    #[test]
+    fn a_number_glued_to_its_variant_is_compared_as_a_number() {
+        for (a, b) in [("9jdk", "10jdk"), ("10jdk", "9jdk")] {
+            let occurrences = [a, b].map(|version| PackageOccurrence {
+                file_type: FileType::Dockerfile,
+                version: version.to_string(),
+                original_name: "acme/app".to_string(),
+                ..Default::default()
+            });
+            assert_eq!(
+                find_highest_version(&occurrences, Lang::Docker).as_deref(),
+                Some("10jdk")
+            );
+        }
     }
 }

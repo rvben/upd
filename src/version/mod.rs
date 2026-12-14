@@ -51,6 +51,9 @@ pub fn written_version(
         (FileType::GradleCatalog | FileType::GradleScript | FileType::GradleWrapper, _) => {
             new_version.to_string()
         }
+        (FileType::Dockerfile | FileType::DockerCompose, false) => {
+            match_tag_precision(original, new_version)
+        }
         // Refs carry their own prefix.
         (FileType::GithubActions | FileType::PreCommitConfig, _) => {
             match_precision_with_prefix(original, new_version, full_precision)
@@ -62,6 +65,23 @@ pub fn written_version(
         ),
         (_, true) => new_version.to_string(),
         (_, false) => match_version_precision(original, new_version),
+    }
+}
+
+/// Match an image tag's number of release segments, keeping the variant that
+/// follows them: `1.24-alpine` raised to `1.25.3-alpine` is `1.25-alpine`.
+fn match_tag_precision(original: &str, new_version: &str) -> String {
+    use crate::registry::docker::TagPattern;
+
+    match (TagPattern::parse(original), TagPattern::parse(new_version)) {
+        (Some(old), Some(new)) if old.segments.len() < new.segments.len() => {
+            let segments: Vec<String> = new.segments[..old.segments.len()]
+                .iter()
+                .map(u64::to_string)
+                .collect();
+            format!("{}{}{}", new.prefix, segments.join("."), new.suffix)
+        }
+        _ => new_version.to_string(),
     }
 }
 
@@ -121,6 +141,20 @@ pub fn match_version_precision(original: &str, new_version: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_image_tag_keeps_its_variant_at_any_precision() {
+        for (original, target, written) in [
+            ("1.24-alpine", "1.25.3-alpine", "1.25-alpine"),
+            ("1.24", "1.25.3", "1.25"),
+            ("v1", "v2.3.4", "v2"),
+            ("1.24.1-alpine", "1.25.3-alpine", "1.25.3-alpine"),
+        ] {
+            for file_type in [FileType::Dockerfile, FileType::DockerCompose] {
+                assert_eq!(written_version(file_type, original, target, false), written);
+            }
+        }
+    }
 
     #[test]
     fn test_match_version_precision() {

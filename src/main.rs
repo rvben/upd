@@ -6129,23 +6129,40 @@ fn apply_alignments(alignments: &[&PackageAlignment], full_precision: bool) -> R
     type FileUpdates<'a> = (FileType, Vec<VersionEdit<'a>>);
     let mut updates_by_file: HashMap<&std::path::Path, FileUpdates<'_>> = HashMap::new();
 
-    for alignment in alignments {
-        for occurrence in alignment.misaligned_occurrences() {
-            updates_by_file
-                .entry(occurrence.file_path.as_path())
-                .or_insert_with(|| (occurrence.file_type, Vec::new()))
-                .1
-                .push(VersionEdit {
-                    package: &alignment.package_name,
-                    old_version: &occurrence.version,
-                    new_version: &alignment.highest_version,
-                    line_num: occurrence.line_number,
-                    expected_source: None,
-                    // Alignment equalises declared version strings across
-                    // manifests; it never touches a workflow's commit pin.
-                    sha_pin: None,
-                });
-        }
+    // The highest version is another file's spelling; each occurrence takes it
+    // at the precision it declares.
+    let occurrences: Vec<_> = alignments
+        .iter()
+        .flat_map(|alignment| {
+            alignment
+                .misaligned_occurrences()
+                .into_iter()
+                .map(|occurrence| {
+                    let target = written_version(
+                        occurrence.file_type,
+                        &occurrence.version,
+                        &alignment.highest_version,
+                        full_precision,
+                    );
+                    (&alignment.package_name, occurrence, target)
+                })
+        })
+        .collect();
+    for (package, occurrence, target) in &occurrences {
+        updates_by_file
+            .entry(occurrence.file_path.as_path())
+            .or_insert_with(|| (occurrence.file_type, Vec::new()))
+            .1
+            .push(VersionEdit {
+                package,
+                old_version: &occurrence.version,
+                new_version: target,
+                line_num: occurrence.line_number,
+                expected_source: None,
+                // Alignment equalises declared version strings across
+                // manifests; it never touches a workflow's commit pin.
+                sha_pin: None,
+            });
     }
 
     let mut total_updated = 0;
@@ -9991,6 +10008,51 @@ serde = "1.0.1"
                 );
             }
         }
+    }
+
+    #[test]
+    fn aligned_image_tags_keep_the_precision_each_file_declares() {
+        let dir = tempfile::tempdir().unwrap();
+        let occurrence = |name: &str, content: &str, version: &str, file_type, line| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, content).unwrap();
+            PackageOccurrence {
+                file_path: path,
+                file_type,
+                version: version.into(),
+                line_number: Some(line),
+                original_name: "nginx".into(),
+                is_bumpable: true,
+                ..Default::default()
+            }
+        };
+        let result = find_alignments(
+            std::collections::HashMap::from([(
+                ("nginx".to_string(), Lang::Docker),
+                vec![
+                    occurrence(
+                        "Dockerfile",
+                        "FROM nginx:1.24\n",
+                        "1.24",
+                        FileType::Dockerfile,
+                        1,
+                    ),
+                    occurrence(
+                        "compose.yml",
+                        "services:\n  web:\n    image: nginx:1.25.3\n",
+                        "1.25.3",
+                        FileType::DockerCompose,
+                        3,
+                    ),
+                ],
+            )]),
+            false,
+        );
+        assert_eq!(apply_alignments(&[&result.packages[0]], false).unwrap(), 1);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("Dockerfile")).unwrap(),
+            "FROM nginx:1.25\n"
+        );
     }
 
     #[test]

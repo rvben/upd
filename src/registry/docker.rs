@@ -22,14 +22,14 @@ struct ImageLocation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct TagPattern {
-    prefix: String,
-    segments: Vec<u64>,
-    suffix: String,
+pub(crate) struct TagPattern {
+    pub(crate) prefix: String,
+    pub(crate) segments: Vec<u64>,
+    pub(crate) suffix: String,
 }
 
 impl TagPattern {
-    fn parse(tag: &str) -> Option<Self> {
+    pub(crate) fn parse(tag: &str) -> Option<Self> {
         let (prefix, rest) = tag
             .strip_prefix('v')
             .map_or_else(|| ("", tag), |rest| ("v", rest));
