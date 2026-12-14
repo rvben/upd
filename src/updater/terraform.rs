@@ -465,7 +465,6 @@ impl Updater for TerraformUpdater {
 
         for (idx, dep) in parsed_deps.iter().enumerate() {
             if options.is_package_filtered_out(&dep.source) {
-                result.unchanged += 1;
                 continue;
             }
 

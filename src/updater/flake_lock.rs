@@ -502,7 +502,6 @@ impl Updater for FlakeLockUpdater {
         let mut candidates: Vec<(&FlakeInput, &str)> = Vec::new();
         for input in &inputs {
             if options.is_package_filtered_out(&input.name) {
-                result.unchanged += 1;
                 continue;
             }
             let current = input.locked_rev.as_deref().map(short).unwrap_or_default();

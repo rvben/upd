@@ -608,7 +608,6 @@ impl AnnotatedUpdater {
             }
 
             if options.is_package_filtered_out(&line.package) {
-                result.unchanged += 1;
                 continue;
             }
 
@@ -622,7 +621,6 @@ impl AnnotatedUpdater {
                 || lang_selected(&options.langs, line.source),
                 |langs| langs.contains(&line.source.lang()),
             ) {
-                result.unchanged += 1;
                 continue;
             }
 
@@ -1599,7 +1597,7 @@ mod tests {
         let (result, written) = run(MIXED_SOURCE_FILE, mixed_source_set(), options).await;
 
         assert!(result.updated.is_empty(), "{result:?}");
-        assert_eq!(result.unchanged, 2);
+        assert_eq!(result.unchanged, 0, "nothing was checked");
         assert_eq!(written, MIXED_SOURCE_FILE);
     }
 
@@ -1794,8 +1792,8 @@ mod tests {
             "only the selected package is looked up"
         );
         assert_eq!(
-            result.unchanged, 1,
-            "the filtered-out line counts unchanged"
+            result.unchanged, 0,
+            "a line that was not checked is not counted as current"
         );
         assert_eq!(
             written,

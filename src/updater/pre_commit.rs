@@ -469,7 +469,6 @@ impl PreCommitUpdater {
             return (result, None).into();
         }
         if options.is_package_filtered_out(repo) {
-            result.unchanged += 1;
             return (result, None).into();
         }
         if options.should_ignore(repo) {

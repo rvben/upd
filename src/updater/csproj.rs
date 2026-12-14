@@ -198,7 +198,6 @@ impl Updater for CsprojUpdater {
 
         for pkg in &packages {
             if options.is_package_filtered_out(&pkg.name) {
-                result.unchanged += 1;
                 continue;
             }
 

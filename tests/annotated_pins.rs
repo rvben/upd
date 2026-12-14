@@ -224,8 +224,18 @@ async fn an_included_env_file_is_discovered_and_updated_end_to_end() {
     let report = json_of(&output);
     assert_eq!(report["summary"]["files_scanned"], 1);
     assert_eq!(report["summary"]["updates_total"], 1);
+    assert_eq!(report["summary"]["up_to_date"], 0);
     assert_eq!(report["files"][0]["file_type"], "annotated");
     assert_eq!(report["files"][0]["updates"][0]["package"], "shinyhub");
+
+    // The same file again: checked and current, which is not the same as unseen.
+    let again = json_of(&run(
+        &dir,
+        &mock.uri(),
+        &["update", "--output", "json", "."],
+    ));
+    assert_eq!(again["summary"]["updates_total"], 0);
+    assert_eq!(again["summary"]["up_to_date"], 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

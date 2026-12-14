@@ -982,7 +982,6 @@ impl PyProjectUpdater {
                 }
 
                 if options.is_package_filtered_out(&parsed.package) {
-                    result.unchanged += 1;
                     continue;
                 }
 
@@ -1347,9 +1346,6 @@ impl PyProjectUpdater {
             });
 
             if options.is_package_filtered_out(&target.package) {
-                if target.version.is_some() {
-                    result.unchanged += 1;
-                }
                 continue;
             }
             if options.get_pinned_version(&target.package).is_none()
@@ -1733,7 +1729,6 @@ impl PyProjectUpdater {
                 let line_num = line_index.line_for(section_path, &package);
 
                 if options.is_package_filtered_out(&package) {
-                    result.unchanged += 1;
                     continue;
                 }
 

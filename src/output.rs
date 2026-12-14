@@ -392,6 +392,10 @@ pub struct UpdateSummary {
     /// Disjoint from the three version levels.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub updates_revision: usize,
+    /// Dependencies with nothing to update. Always present:
+    /// a run that looked at nothing has to read differently from one that found
+    /// everything current.
+    pub up_to_date: usize,
     pub pinned: usize,
     pub ignored: usize,
     pub errors: usize,

@@ -262,7 +262,6 @@ impl PackageJsonUpdater {
 
                         // Apply config guards uniformly before any per-shape routing.
                         if options.is_package_filtered_out(package) {
-                            result.unchanged += 1;
                             continue;
                         }
                         if options.should_ignore(package) {

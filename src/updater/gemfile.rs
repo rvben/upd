@@ -285,7 +285,6 @@ impl Updater for GemfileUpdater {
 
         for (line_idx, line, parsed) in &parsed_gems {
             if options.is_package_filtered_out(&parsed.name) {
-                result.unchanged += 1;
                 continue;
             }
 

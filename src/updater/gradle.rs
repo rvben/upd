@@ -555,7 +555,6 @@ impl Updater for GradleUpdater {
             for entry in &entries {
                 let e = *entry;
                 if options.is_package_filtered_out(&e.package) {
-                    result.unchanged += 1;
                     continue;
                 }
                 if options.should_ignore(&e.package) {

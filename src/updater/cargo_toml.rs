@@ -396,7 +396,6 @@ impl CargoTomlUpdater {
             let line_num = line_index.line_for(section_path, key);
 
             if options.is_package_filtered_out(&package) && options.is_package_filtered_out(key) {
-                result.unchanged += 1;
                 continue;
             }
 

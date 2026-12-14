@@ -286,7 +286,6 @@ impl Updater for RequirementsUpdater {
 
         for (line_idx, line, parsed) in &parsed_deps {
             if options.is_package_filtered_out(&parsed.package) {
-                result.unchanged += 1;
                 continue;
             }
 

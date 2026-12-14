@@ -437,7 +437,6 @@ impl Updater for MiseUpdater {
             // An entry the caller excluded is not reported at all: they said not
             // to look at it, so upd not having looked is not news.
             if options.is_package_filtered_out(&entry.key) {
-                result.unchanged += 1;
                 continue;
             }
             if options.should_ignore(&entry.key) {

@@ -652,7 +652,6 @@ impl Updater for DockerUpdater {
             }
             let line_number = Some(dependency.line_idx + 1);
             if options.is_package_filtered_out(&dependency.image) {
-                result.unchanged += 1;
                 continue;
             }
             if options.should_ignore(&dependency.image) {
@@ -1049,5 +1048,21 @@ mod tests {
             written.push(moved_under_a_weeks_cooldown(current, &candidates).await);
         }
         assert_eq!(written, ["2.0.0", "1.3-rc", "10jdk"]);
+    }
+
+    #[tokio::test]
+    async fn a_package_the_filter_leaves_out_is_not_counted_as_current() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Dockerfile");
+        std::fs::write(&path, "FROM rust:1.90\nFROM alpine:3.22\n").unwrap();
+        let registry = MockRegistry::new("docker")
+            .with_version(&DockerRegistry::lookup_key("alpine", "3.22"), "3.22");
+        let mut options = UpdateOptions::new(true, false);
+        options.packages = vec!["alpine".to_string()];
+        let result = DockerUpdater::new()
+            .update(&path, &registry, options)
+            .await
+            .unwrap();
+        assert_eq!(result.unchanged, 1);
     }
 }

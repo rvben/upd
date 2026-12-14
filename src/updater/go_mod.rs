@@ -205,7 +205,6 @@ impl Updater for GoModUpdater {
                 }
 
                 if options.is_package_filtered_out(module) {
-                    result.unchanged += 1;
                     continue;
                 }
 

@@ -3910,6 +3910,7 @@ fn emit_update_json(input: UpdateReportInput<'_>, bounded: &BoundedOutputParams<
         updates_minor: minor + floor_minor,
         updates_patch: patch + floor_patch,
         updates_revision: revision,
+        up_to_date: total_result.unchanged,
         pinned: total_result.pinned.len(),
         ignored: total_result.ignored.len() + floor_ignored,
         errors: total_result.errors.len(),

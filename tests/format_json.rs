@@ -46,6 +46,7 @@ fn update_format_json_on_empty_workspace_emits_valid_schema() {
     let summary = &json["summary"];
     assert_eq!(summary["files_scanned"], 0);
     assert_eq!(summary["updates_total"], 0);
+    assert_eq!(summary["up_to_date"], 0);
     assert_eq!(summary["errors"], 0);
 }
 

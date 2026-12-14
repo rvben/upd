@@ -316,7 +316,6 @@ impl DenoUpdater {
             // it is mapped from.
             let line = line_for_import(&content, key);
             if options.is_package_filtered_out(&spec.package) {
-                result.unchanged += 1;
                 continue;
             }
             if options.should_ignore(&spec.package) {
