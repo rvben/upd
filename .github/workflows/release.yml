@@ -108,11 +108,13 @@ jobs:
           ref: ${{ needs.metadata.outputs.release-ref }}
           persist-credentials: false
 
-      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
         with:
           version: "2026.9.2"
           experimental: true
           install: false
+          # Later steps run `mise install`, which queries the GitHub API.
+          persist_github_token: true
           cache: false
 
       - name: Install test tools
@@ -155,11 +157,13 @@ jobs:
           ref: ${{ needs.metadata.outputs.release-ref }}
           persist-credentials: false
 
-      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
         with:
           version: "2026.9.2"
           experimental: true
           install: false
+          # Later steps run `mise install`, which queries the GitHub API.
+          persist_github_token: true
           cache: false
 
       - name: Install base build tools
@@ -259,11 +263,13 @@ jobs:
         with:
           ref: ${{ needs.metadata.outputs.release-ref }}
           persist-credentials: false
-      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
         with:
           version: "2026.9.2"
           experimental: true
           install: false
+          # Later steps run `mise install`, which queries the GitHub API.
+          persist_github_token: true
           cache: false
       - name: Install base source-distribution tools
         run: mise install rust python
@@ -387,11 +393,13 @@ jobs:
         with:
           ref: ${{ needs.metadata.outputs.release-ref }}
           persist-credentials: false
-      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
         with:
           version: "2026.9.2"
           experimental: true
           install: false
+          # Later steps run `mise install`, which queries the GitHub API.
+          persist_github_token: true
           cache: false
 
       - name: Install publication tools
