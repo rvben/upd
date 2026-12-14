@@ -157,6 +157,10 @@ impl DockerUpdater {
         let mut dependencies = Vec::new();
         let mut warnings = Vec::new();
         let mut services_indent = None;
+        // How deep the service names and the keys of the current service are.
+        // An `image` key any deeper, under `environment` or a label, is data.
+        let mut name_indent = None;
+        let mut key_indent = None;
         for (line_idx, line) in content.lines().enumerate() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -165,6 +169,8 @@ impl DockerUpdater {
             let indent = Self::indentation(line);
             if trimmed == "services:" {
                 services_indent = Some(indent);
+                name_indent = None;
+                key_indent = None;
                 continue;
             }
             let Some(root_indent) = services_indent else {
@@ -172,6 +178,13 @@ impl DockerUpdater {
             };
             if indent <= root_indent {
                 services_indent = None;
+                continue;
+            }
+            if indent <= *name_indent.get_or_insert(indent) {
+                key_indent = None;
+                continue;
+            }
+            if indent > *key_indent.get_or_insert(indent) {
                 continue;
             }
             let Some(captures) = self.compose_image_re.captures(line) else {
@@ -976,5 +989,14 @@ mod tests {
             updated,
             "FROM alpine:3.22\r\nFROM alpine:3.22\nFROM alpine:3.23\r\nFROM alpine:3.22"
         );
+    }
+
+    #[test]
+    fn only_a_services_own_image_key_names_its_image() {
+        let content = "services:\n  app:\n    environment:\n      image: redis:6379\n    image: nginx:1.24\n    labels:\n        image: postgres:16\n\n  db:\n      image: mariadb:11.4\n";
+        let (dependencies, warnings) = DockerUpdater::new().parse_compose(content);
+        let found: Vec<_> = dependencies.iter().map(|d| d.image.as_str()).collect();
+        assert_eq!(found, ["nginx", "mariadb"]);
+        assert!(warnings.is_empty());
     }
 }
