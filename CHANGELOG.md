@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.11](https://github.com/rvben/upd/compare/v0.18.10...v0.18.11) - 2026-12-14
+
+### Added
+
+- **docker**: read Dockerfiles named by their extension ([9029fae](https://github.com/rvben/upd/commit/9029faec782d6d243913f8ac18a99a3f34f11fd9))
+- **docker**: update digest-pinned images, Jinja templates and annotated pins ([d269a8f](https://github.com/rvben/upd/commit/d269a8f5180d8878e6f121ae641c5d7bde61fc4a))
+- **json**: report how many dependencies are up to date ([0916cf0](https://github.com/rvben/upd/commit/0916cf0bc9e01d71cfd7b3d010e6e4f10cd0024f))
+
+### Fixed
+
+- **align**: raise an image tag only within its own variant ([a98144f](https://github.com/rvben/upd/commit/a98144ff4b7b2ccb4747f0adc561d7eb9474af70))
+- **docker**: let a cooldown consider every newer tag in the channel ([95d47e7](https://github.com/rvben/upd/commit/95d47e75c9734dbdee82ad833ad03e634fab6180))
+- **docker**: read only a service's own image key in Compose files ([408a443](https://github.com/rvben/upd/commit/408a4430720a365bddf2097335f29770980d071a))
+- **docker**: edit the right line in files with mixed line endings ([5f590f2](https://github.com/rvben/upd/commit/5f590f25c99933629313e1ebc230e3cea153f30c))
+
 ## [0.18.10](https://github.com/rvben/upd/compare/v0.18.9...v0.18.10) - 2026-12-06
 
 ### Fixed
