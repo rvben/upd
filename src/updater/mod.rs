@@ -1724,7 +1724,13 @@ impl FileType {
             return Some(FileType::FlakeLock);
         }
 
-        if file_name == "Dockerfile" || file_name.starts_with("Dockerfile.") {
+        // `Dockerfile`, `Dockerfile.ci`, and `api.Dockerfile`.
+        if file_name == "Dockerfile"
+            || file_name.starts_with("Dockerfile.")
+            || file_name
+                .rsplit_once('.')
+                .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("dockerfile"))
+        {
             return Some(FileType::Dockerfile);
         }
 
@@ -3151,6 +3157,30 @@ mod tests {
             FileType::detect_with_annotated(Path::new("/repo/Dockerfile.ci"), false),
             Some(FileType::Dockerfile)
         );
+    }
+
+    /// Docker finds `api.Dockerfile` next to an `api.Dockerfile.dockerignore`,
+    /// so the suffix form names a Dockerfile and the ignore file does not.
+    #[test]
+    fn detect_reads_a_dockerfile_named_by_its_extension() {
+        for name in ["api.Dockerfile", "api.dockerfile", "api.prod.Dockerfile"] {
+            assert_eq!(
+                FileType::detect(&Path::new("/repo").join(name)),
+                Some(FileType::Dockerfile),
+                "{name}"
+            );
+        }
+        for name in [
+            "api.Dockerfile.dockerignore",
+            "my-dockerfile",
+            "dockerfile-notes.md",
+        ] {
+            assert_eq!(
+                FileType::detect(&Path::new("/repo").join(name)),
+                None,
+                "{name}"
+            );
+        }
     }
 
     /// An earlier rule always wins, which holds by construction because

@@ -346,7 +346,8 @@ is reported as unavailable for this ecosystem.
 
 ## Docker / OCI images
 
-- `Dockerfile` and `Dockerfile.*` (`FROM` references, including multi-stage files)
+- `Dockerfile`, `Dockerfile.*` and `*.Dockerfile` (`FROM` references, including
+  multi-stage files)
 - `compose.yml`, `compose.yaml`, `docker-compose.yml`, `docker-compose.yaml`, and
   their named variants such as `compose.production.yml`. Jinja templates of these
   (`docker-compose.yml.j2`, also `.jinja` and `.jinja2`) are read as they are
