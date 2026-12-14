@@ -189,8 +189,8 @@ upd --max-bump minor
 # Restrict to exactly one level (repeatable, comma-separated)
 upd --only-bump major
 
-# Write nothing but registry versions at that level: pins, flake revisions
-# and other level-less writes are reported as held instead of written
+# Write nothing but registry versions at that level: pins, flake and
+# image digest revisions, and other level-less writes are reported as held instead of written
 upd --only-bump major --strict-bump
 
 # One ecosystem at a time: python, node, rust, go, ruby, dot-net,
@@ -215,7 +215,7 @@ upd --show-config
 
 `--fail-on-blocked` is supported only by `upd update` or the default `upd`
 invocation. `--check --fail-on-blocked` exits 1 for safety refusals and 2 for
-failed registry requests. Unsupported Docker digest pins and bare pre-commit
+failed registry requests. Docker digests without a tag and bare pre-commit
 commit pins remain `not-examined` and do not fail this check. Pre-commit pins
 with a `# frozen: <tag>` comment are verified and updated together with that
 comment; a mismatch fails the strict check. The reusable workflow's

@@ -130,7 +130,7 @@ pub struct Cli {
     ///
     /// Without it, `--only-bump` limits version updates but still writes the
     /// changes no bump level describes: configured pins, moved Nix flake
-    /// revisions, rewrites with no version to classify, `[normalize]`
+    /// revisions, refreshed image digests, rewrites with no version to classify, `[normalize]`
     /// reshapes, the `rvben/upd` self-pin and SHA-pin release comments. With
     /// it, each of those is reported held (`capped[]` with reason
     /// `strict-bump`) and nothing else is written. Requires `--only-bump`.

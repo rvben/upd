@@ -1,9 +1,10 @@
 use super::{
-    CooldownOutcome, FileType, Lang, OwnsLines, ParsedDependency, SkipStatus, SkippedUpdate,
-    UpdateOptions, UpdateResult, Updater, apply_cooldown, downgrade_warning, read_file_safe,
-    write_file_atomic,
+    CooldownOutcome, FileType, HeldWrite, Lang, OwnsLines, ParsedDependency, RefreshCooldown,
+    SkipStatus, SkippedUpdate, UpdateOptions, UpdateResult, Updater, WriteKind, apply_cooldown,
+    apply_refresh_cooldown, downgrade_warning, read_file_safe, write_file_atomic,
 };
-use crate::annotation::{ParseOutcome, is_version_token, parse_line};
+use crate::annotation::{AnnotationSource, ParseOutcome, is_version_token, parse_line};
+use crate::image_reference::{self, ParsedReference, annotated_spans, is_version, split_version};
 use crate::registry::docker::is_prerelease_tag;
 use crate::registry::{DockerRegistry, Registry};
 use anyhow::{Result, anyhow};
@@ -18,18 +19,11 @@ use std::sync::LazyLock;
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DockerDependency {
     image: String,
-    tag: String,
+    /// The tag, with its digest when one is written.
+    version: String,
     line_idx: usize,
-    tag_range: Range<usize>,
-    digest_pinned: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ImageReference {
-    image: String,
-    tag: String,
-    tag_range: Range<usize>,
-    digest_pinned: bool,
+    /// Where `version` is written on its line.
+    span: Range<usize>,
 }
 
 pub struct DockerUpdater {
@@ -41,7 +35,7 @@ pub struct DockerUpdater {
 impl DockerUpdater {
     pub fn new() -> Self {
         Self {
-            from_re: Regex::new(r"(?i)^\s*FROM\s+(?:--platform=\S+\s+)?(\S+)")
+            from_re: Regex::new(r"(?i)^\s*FROM\s+(?:--platform=\S+\s+)?((?:\{\{.*?\}\}|\S)+)")
                 .expect("valid Dockerfile FROM regex"),
             compose_image_re: Regex::new(r"^(\s*)image\s*:\s*(.*?)\s*(?:#.*)?$")
                 .expect("valid Compose image regex"),
@@ -52,67 +46,6 @@ impl DockerUpdater {
     pub fn with_verbose(mut self, verbose: bool) -> Self {
         self.verbose = verbose;
         self
-    }
-
-    fn parse_reference(value: &str) -> Option<ImageReference> {
-        let trimmed = value.trim();
-        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("scratch") {
-            return None;
-        }
-        let quote_len = usize::from(
-            (trimmed.starts_with('"') && trimmed.ends_with('"'))
-                || (trimmed.starts_with('\'') && trimmed.ends_with('\'')),
-        );
-        let unquoted = if quote_len == 1 {
-            &trimmed[1..trimmed.len() - 1]
-        } else {
-            trimmed
-        };
-
-        // Compose commonly wraps the default reference in ${NAME:-...}. The
-        // default is the dependency declaration; a runtime override remains a
-        // runtime concern and is deliberately untouched.
-        let (reference, wrapper_offset) = if unquoted.starts_with("${")
-            && unquoted.ends_with('}')
-            && let Some(default_at) = unquoted.find(":-")
-        {
-            (
-                &unquoted[default_at + 2..unquoted.len() - 1],
-                default_at + 2,
-            )
-        } else {
-            (unquoted, 0)
-        };
-
-        // A variable inside a Dockerfile FROM expression needs its ARG
-        // declaration updated, not the FROM line. That composed form is
-        // reported separately rather than partly rewritten here.
-        if reference.contains('$') || reference.chars().any(char::is_whitespace) {
-            return None;
-        }
-
-        let (without_digest, digest_pinned) = match reference.rsplit_once('@') {
-            Some((base, digest)) if digest.starts_with("sha256:") => (base, true),
-            _ => (reference, false),
-        };
-        let last_slash = without_digest.rfind('/');
-        let colon = without_digest.rfind(':')?;
-        if last_slash.is_some_and(|slash| colon < slash) {
-            return None;
-        }
-        let image = &without_digest[..colon];
-        let tag = &without_digest[colon + 1..];
-        if image.is_empty() || tag.is_empty() {
-            return None;
-        }
-        let leading_ws = value.len() - value.trim_start().len();
-        let tag_start = leading_ws + quote_len + wrapper_offset + colon + 1;
-        Some(ImageReference {
-            image: image.to_string(),
-            tag: tag.to_string(),
-            tag_range: tag_start..tag_start + tag.len(),
-            digest_pinned,
-        })
     }
 
     fn parse_dockerfile(&self, content: &str) -> (Vec<DockerDependency>, Vec<String>) {
@@ -126,28 +59,37 @@ impl DockerUpdater {
                 continue;
             };
             let value = reference_match.as_str();
-            if value.contains('$') {
-                if self.verbose {
-                    warnings.push(format!(
-                        "line {}: variable-based FROM references are not rewritten; pin the complete image reference directly",
-                        line_idx + 1
-                    ));
+            let reference = match image_reference::parse(value) {
+                ParsedReference::Image(reference) => reference,
+                ParsedReference::None => continue,
+                ParsedReference::Computed => {
+                    if value.contains("{{") {
+                        warnings.push(Self::computed_image_warning(line_idx));
+                    } else if self.verbose {
+                        warnings.push(format!(
+                            "line {}: variable-based FROM references are not rewritten; pin the complete image reference directly",
+                            line_idx + 1
+                        ));
+                    }
+                    continue;
                 }
-                continue;
-            }
-            let Some(reference) = Self::parse_reference(value) else {
-                continue;
             };
             dependencies.push(DockerDependency {
                 image: reference.image,
-                tag: reference.tag,
+                version: reference.version,
                 line_idx,
-                tag_range: (reference_match.start() + reference.tag_range.start)
-                    ..(reference_match.start() + reference.tag_range.end),
-                digest_pinned: reference.digest_pinned,
+                span: (reference_match.start() + reference.span.start)
+                    ..(reference_match.start() + reference.span.end),
             });
         }
         (dependencies, warnings)
+    }
+
+    fn computed_image_warning(line_idx: usize) -> String {
+        format!(
+            "line {}: the image version comes from a variable without a default here; annotate the line that sets it with '# upd: docker <image>' to keep it updated",
+            line_idx + 1
+        )
     }
 
     fn indentation(line: &str) -> usize {
@@ -164,7 +106,13 @@ impl DockerUpdater {
         let mut key_indent = None;
         for (line_idx, line) in content.lines().enumerate() {
             let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
+            // A template statement renders to nothing, so its own indentation
+            // does not end the mapping around it.
+            if trimmed.is_empty()
+                || trimmed.starts_with('#')
+                || trimmed.starts_with("{%")
+                || trimmed.starts_with("{#")
+            {
                 continue;
             }
             let indent = Self::indentation(line);
@@ -194,22 +142,20 @@ impl DockerUpdater {
             let Some(value_match) = captures.get(2) else {
                 continue;
             };
-            let Some(reference) = Self::parse_reference(value_match.as_str()) else {
-                if value_match.as_str().contains('$') && !value_match.as_str().contains(":-") {
-                    warnings.push(format!(
-                        "line {}: runtime-only Compose image variables have no default version to update",
-                        line_idx + 1
-                    ));
+            let reference = match image_reference::parse(value_match.as_str()) {
+                ParsedReference::Image(reference) => reference,
+                ParsedReference::None => continue,
+                ParsedReference::Computed => {
+                    warnings.push(Self::computed_image_warning(line_idx));
+                    continue;
                 }
-                continue;
             };
             dependencies.push(DockerDependency {
                 image: reference.image,
-                tag: reference.tag,
+                version: reference.version,
                 line_idx,
-                tag_range: (value_match.start() + reference.tag_range.start)
-                    ..(value_match.start() + reference.tag_range.end),
-                digest_pinned: reference.digest_pinned,
+                span: (value_match.start() + reference.span.start)
+                    ..(value_match.start() + reference.span.end),
             });
         }
         (dependencies, warnings)
@@ -277,7 +223,7 @@ impl DockerUpdater {
                 let dependency = &dependencies[*idx];
                 let start = line_starts[dependency.line_idx];
                 (
-                    start + dependency.tag_range.start..start + dependency.tag_range.end,
+                    start + dependency.span.start..start + dependency.span.end,
                     value.as_str(),
                 )
             })
@@ -305,7 +251,7 @@ impl DockerUpdater {
         let (dependencies, _) = self.parse(content, file_type);
         let index = dependencies.iter().position(|dependency| {
             dependency.image == package
-                && dependency.tag == current
+                && dependency.version == current
                 && line_number.is_none_or(|line| dependency.line_idx + 1 == line)
         })?;
         Some(Self::replace_dependencies(
@@ -523,7 +469,14 @@ pub(crate) fn analyze_dockerfile(content: &str) -> DockerfileAnalysis {
                     ParseOutcome::Checksum(_) => {
                         crate::updater::annotated::checksum::assignment(raw).is_some()
                     }
-                    _ => literal_version_assignment(trimmed),
+                    ParseOutcome::Found(annotation)
+                        if annotation.source == AnnotationSource::Docker =>
+                    {
+                        literal_assignment(trimmed)
+                            .is_some_and(|value| !value.contains(char::is_whitespace))
+                            && !annotated_spans(raw, &annotation.package).is_empty()
+                    }
+                    _ => literal_assignment(trimmed).is_some_and(is_version_token),
                 })
             {
                 outcomes[idx] = match outcome {
@@ -569,29 +522,27 @@ pub(crate) fn analyze_dockerfile(content: &str) -> DockerfileAnalysis {
     }
 }
 
-fn literal_version_assignment(line: &str) -> bool {
-    let Some((instruction, assignment)) = line.split_once(char::is_whitespace) else {
-        return false;
-    };
+/// The value a single `ARG NAME=value` or `ENV NAME=value` assigns.
+fn literal_assignment(line: &str) -> Option<&str> {
+    let (instruction, assignment) = line.split_once(char::is_whitespace)?;
     if !instruction.eq_ignore_ascii_case("ARG") && !instruction.eq_ignore_ascii_case("ENV") {
-        return false;
+        return None;
     }
-    let Some((name, value)) = assignment.trim().split_once('=') else {
-        return false;
-    };
-    if name.is_empty()
-        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        || name.as_bytes()[0].is_ascii_digit()
-    {
-        return false;
+    let (name, value) = assignment.trim().split_once('=')?;
+    if !crate::annotation::valid_variable(name) {
+        return None;
     }
-    let value = value.trim();
-    let value = value
-        .strip_prefix('"')
-        .and_then(|v| v.strip_suffix('"'))
-        .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
-        .unwrap_or(value);
-    is_version_token(value)
+    // Whitespace ends an assignment: `ENV A= B=1` sets `A` to nothing, then `B`.
+    if value.starts_with(char::is_whitespace) {
+        return None;
+    }
+    Some(
+        value
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+            .unwrap_or(value),
+    )
 }
 
 impl OwnsLines for DockerUpdater {
@@ -614,6 +565,309 @@ impl Default for DockerUpdater {
     }
 }
 
+/// Whether a written image version may be raised to another file's.
+///
+/// A tag without a number has no order, and a digest belongs to the tag it was
+/// resolved for, so neither can be copied from or onto another declaration.
+pub(crate) fn is_alignable(version: &str) -> bool {
+    matches!(split_version(version), (Some(tag), None) if DockerUpdater::numeric_segments(tag).is_some())
+}
+
+/// Resolve one written image version and record the outcome in `result`.
+/// Returns what to write in its place, or `None` when it stays as it is.
+///
+/// The caller has already applied the package filter and the ignore list. One
+/// function serves image references and `upd: docker` annotations, so the same
+/// image gets the same answer wherever its version is written.
+pub(crate) async fn resolve_image(
+    image: &str,
+    version: &str,
+    line_number: Option<usize>,
+    registry: &dyn Registry,
+    options: &UpdateOptions,
+    result: &mut UpdateResult,
+) -> Option<String> {
+    let (tag, digest) = split_version(version);
+    let unexamined = |reason, message: &str| SkippedUpdate {
+        package: image.to_string(),
+        current: version.to_string(),
+        status: SkipStatus::NotExamined,
+        reason,
+        message: message.to_string(),
+        line_number,
+    };
+    let Some(tag) = tag else {
+        result.skipped.push(unexamined(
+            "digest-pin",
+            "a digest without a tag names no channel to follow; write tag@digest to keep it updated",
+        ));
+        return None;
+    };
+    if digest.is_some_and(|digest| !digest.starts_with("sha256:")) {
+        result.skipped.push(unexamined(
+            "digest-pin",
+            "only sha256 image digests can be updated",
+        ));
+        return None;
+    }
+    let is_numeric = DockerUpdater::numeric_segments(tag).is_some();
+    if !is_numeric && digest.is_none() {
+        result.skipped.push(unexamined(
+            "floating-tag",
+            "floating or non-numeric tags do not define a safe update channel",
+        ));
+        return None;
+    }
+
+    if let Some(pinned) = options.get_pinned_version(image) {
+        let (pinned_tag, pinned_digest) = split_version(pinned);
+        let unusable = match pinned_tag {
+            None => Some(
+                "[pin] names a digest without a tag; write tag@digest to say which tag it belongs to",
+            ),
+            Some(_) if !is_version(pinned) => Some("[pin] is not a valid image tag or tag@digest"),
+            Some(_) => None,
+        };
+        if let Some(message) = unusable {
+            result.skipped.push(SkippedUpdate {
+                status: SkipStatus::Blocked,
+                ..unexamined("digest-pin", message)
+            });
+            return None;
+        }
+        let holds = match pinned_digest {
+            None => pinned_tag == Some(tag),
+            Some(_) => pinned == version,
+        };
+        if holds {
+            result.unchanged += 1;
+            return None;
+        }
+        if result.hold_strict_pin(options, image, version, pinned, line_number) {
+            return None;
+        }
+        let target = if digest.is_some() && pinned_digest.is_none() {
+            with_digest(image, pinned, registry, result).await?
+        } else {
+            pinned.to_string()
+        };
+        result.pinned.push((
+            image.to_string(),
+            version.to_string(),
+            target.clone(),
+            line_number,
+        ));
+        return Some(target);
+    }
+
+    let lookup = DockerRegistry::lookup_key(image, tag);
+    if is_numeric {
+        let latest = match registry.get_latest_version_matching(&lookup, tag).await {
+            Ok(latest) => latest,
+            Err(error) => {
+                result.errors.push(format!("{image}: {error}"));
+                return None;
+            }
+        };
+        if DockerUpdater::is_newer(tag, &latest) {
+            let moved = move_to_tag(
+                image,
+                version,
+                &latest,
+                line_number,
+                registry,
+                options,
+                result,
+            )
+            .await;
+            return match moved {
+                Moved::To(target) => Some(target),
+                Moved::Failed => None,
+                // The tag stays, so it is still owed a rebuild of itself.
+                Moved::Held if digest.is_some() => {
+                    let counted = result.unchanged;
+                    let target =
+                        refresh_digest(image, version, tag, line_number, registry, options, result)
+                            .await;
+                    result.unchanged = counted;
+                    target
+                }
+                Moved::Held => None,
+            };
+        }
+        if latest != tag {
+            result.warnings.push(downgrade_warning(image, &latest, tag));
+        }
+    }
+    if digest.is_none() {
+        result.unchanged += 1;
+        return None;
+    }
+    refresh_digest(image, version, tag, line_number, registry, options, result).await
+}
+
+/// What became of a newer tag.
+enum Moved {
+    To(String),
+    /// Reported as held by the cooldown or the bump ceiling.
+    Held,
+    /// Reported as an error.
+    Failed,
+}
+
+/// Move `version` to a newer tag, within the cooldown and the bump ceiling. A
+/// version written with a digest gets the new tag's digest.
+async fn move_to_tag(
+    image: &str,
+    version: &str,
+    latest: &str,
+    line_number: Option<usize>,
+    registry: &dyn Registry,
+    options: &UpdateOptions,
+    result: &mut UpdateResult,
+) -> Moved {
+    let (tag, digest) = split_version(version);
+    let Some(tag) = tag else {
+        return Moved::Failed;
+    };
+    let lookup = DockerRegistry::lookup_key(image, tag);
+    // The lookup key already limits the candidates to the tag's own channel.
+    let (outcome, note) = apply_cooldown(
+        registry,
+        &lookup,
+        tag,
+        latest,
+        None,
+        is_prerelease_tag(tag),
+        options,
+    )
+    .await;
+    if let Some(note) = note {
+        options.note_cooldown_unavailable(&note);
+    }
+    let (selected, held_back) = match outcome {
+        CooldownOutcome::Unchanged(version) => (version, None),
+        CooldownOutcome::HeldBack {
+            chosen,
+            skipped_version,
+            skipped_published_at,
+        } => (chosen, Some((skipped_version, skipped_published_at))),
+        CooldownOutcome::LookupFailed { error } => {
+            result.errors.push(DockerRegistry::readable(&error));
+            return Moved::Failed;
+        }
+        CooldownOutcome::Skipped {
+            skipped_version,
+            skipped_published_at,
+        } => {
+            result.skipped_by_cooldown.push((
+                image.to_string(),
+                version.to_string(),
+                skipped_version,
+                skipped_published_at,
+            ));
+            return Moved::Held;
+        }
+    };
+    if !options.allows_bump_for(Lang::Docker, tag, &selected) {
+        result.record_capped(image, version, &selected, line_number);
+        return Moved::Held;
+    }
+    let target = if digest.is_some() {
+        match with_digest(image, &selected, registry, result).await {
+            Some(target) => target,
+            None => return Moved::Failed,
+        }
+    } else {
+        selected
+    };
+    result.updated.push((
+        image.to_string(),
+        version.to_string(),
+        target.clone(),
+        line_number,
+    ));
+    if let Some((skipped, published_at)) = held_back {
+        result.held_back.push((
+            image.to_string(),
+            version.to_string(),
+            target.clone(),
+            skipped,
+            published_at,
+        ));
+    }
+    Moved::To(target)
+}
+
+/// Bring the digest of `version` up to what its own tag names now. Publishers
+/// rebuild a tag in place, so a digest falls behind without a new version.
+async fn refresh_digest(
+    image: &str,
+    version: &str,
+    tag: &str,
+    line_number: Option<usize>,
+    registry: &dyn Registry,
+    options: &UpdateOptions,
+    result: &mut UpdateResult,
+) -> Option<String> {
+    let target = with_digest(image, tag, registry, result).await?;
+    if target == version {
+        result.unchanged += 1;
+        return None;
+    }
+    let lookup = DockerRegistry::lookup_key(image, tag);
+    let (outcome, note) = apply_refresh_cooldown(registry, &lookup, tag, options).await;
+    if let Some(note) = note {
+        options.note_cooldown_unavailable(&note);
+    }
+    match outcome {
+        RefreshCooldown::Elapsed => {}
+        RefreshCooldown::TooNew(published_at) => {
+            result.skipped_by_cooldown.push((
+                image.to_string(),
+                version.to_string(),
+                target,
+                published_at,
+            ));
+            return None;
+        }
+        RefreshCooldown::LookupFailed(error) => {
+            result
+                .errors
+                .push(DockerRegistry::readable(&format!("{image}: {error}")));
+            return None;
+        }
+    }
+    if !options.allows_write(WriteKind::Revision) {
+        result.record_strict_hold(HeldWrite::Revision, image, version, &target, line_number);
+        return None;
+    }
+    result.updated.push((
+        image.to_string(),
+        version.to_string(),
+        target.clone(),
+        line_number,
+    ));
+    Some(target)
+}
+
+/// `tag` with the digest it names now. A failed lookup is recorded as an error:
+/// writing the tag alone would drop the pin.
+async fn with_digest(
+    image: &str,
+    tag: &str,
+    registry: &dyn Registry,
+    result: &mut UpdateResult,
+) -> Option<String> {
+    match registry.resolve_ref_to_commit(image, tag).await {
+        Ok(digest) => Some(format!("{tag}@{digest}")),
+        Err(error) => {
+            result.errors.push(format!("{image}: {error}"));
+            None
+        }
+    }
+}
+
 #[async_trait]
 impl Updater for DockerUpdater {
     async fn update(
@@ -633,7 +887,7 @@ impl Updater for DockerUpdater {
         let mut seen = HashSet::new();
 
         for (dependency_idx, dependency) in dependencies.iter().enumerate() {
-            let occurrence = (dependency.image.clone(), dependency.tag.clone());
+            let occurrence = (dependency.image.clone(), dependency.version.clone());
             if !seen.insert(occurrence) {
                 // Every occurrence is still written independently if an update
                 // is found, but one duplicate must not issue a second registry
@@ -642,7 +896,7 @@ impl Updater for DockerUpdater {
                     .iter()
                     .find(|(idx, _)| {
                         dependencies[*idx].image == dependency.image
-                            && dependencies[*idx].tag == dependency.tag
+                            && dependencies[*idx].version == dependency.version
                     })
                     .map(|(_, replacement)| replacement.clone());
                 if let Some(replacement) = replacement {
@@ -657,138 +911,22 @@ impl Updater for DockerUpdater {
             if options.should_ignore(&dependency.image) {
                 result.ignored.push((
                     dependency.image.clone(),
-                    dependency.tag.clone(),
+                    dependency.version.clone(),
                     line_number,
                 ));
                 continue;
             }
-            if dependency.digest_pinned {
-                result.skipped.push(SkippedUpdate {
-                    package: dependency.image.clone(),
-                    current: dependency.tag.clone(),
-                    status: SkipStatus::NotExamined,
-                    reason: "digest-pin",
-                    message: "digest-pinned image updates are not supported; no registry verification was performed"
-                        .to_string(),
-                    line_number,
-                });
-                continue;
-            }
-            if Self::numeric_segments(&dependency.tag).is_none() {
-                result.skipped.push(SkippedUpdate {
-                    package: dependency.image.clone(),
-                    current: dependency.tag.clone(),
-                    status: SkipStatus::NotExamined,
-                    reason: "floating-tag",
-                    message: "floating or non-numeric tags do not define a safe update channel"
-                        .to_string(),
-                    line_number,
-                });
-                continue;
-            }
-            if let Some(pinned) = options.get_pinned_version(&dependency.image) {
-                if pinned == dependency.tag {
-                    result.unchanged += 1;
-                } else if !result.hold_strict_pin(
-                    &options,
-                    &dependency.image,
-                    &dependency.tag,
-                    pinned,
-                    line_number,
-                ) {
-                    replacements.push((dependency_idx, pinned.to_string()));
-                    result.pinned.push((
-                        dependency.image.clone(),
-                        dependency.tag.clone(),
-                        pinned.to_string(),
-                        line_number,
-                    ));
-                }
-                continue;
-            }
-
-            let lookup = DockerRegistry::lookup_key(&dependency.image, &dependency.tag);
-            let latest = match registry
-                .get_latest_version_matching(&lookup, &dependency.tag)
-                .await
-            {
-                Ok(latest) => latest,
-                Err(error) => {
-                    result
-                        .errors
-                        .push(format!("{}: {}", dependency.image, error));
-                    continue;
-                }
-            };
-            if !Self::is_newer(&dependency.tag, &latest) {
-                if latest != dependency.tag {
-                    result.warnings.push(downgrade_warning(
-                        &dependency.image,
-                        &latest,
-                        &dependency.tag,
-                    ));
-                }
-                result.unchanged += 1;
-                continue;
-            }
-
-            // The lookup key already limits the candidates to the tag's own channel.
-            let (outcome, note) = apply_cooldown(
-                registry,
-                &lookup,
-                &dependency.tag,
-                &latest,
-                None,
-                is_prerelease_tag(&dependency.tag),
-                &options,
-            )
-            .await;
-            if let Some(note) = note {
-                options.note_cooldown_unavailable(&note);
-            }
-            let (selected, held_back) = match outcome {
-                CooldownOutcome::Unchanged(version) => (version, None),
-                CooldownOutcome::HeldBack {
-                    chosen,
-                    skipped_version,
-                    skipped_published_at,
-                } => (chosen, Some((skipped_version, skipped_published_at))),
-                CooldownOutcome::LookupFailed { error } => {
-                    result.errors.push(error);
-                    continue;
-                }
-                CooldownOutcome::Skipped {
-                    skipped_version,
-                    skipped_published_at,
-                } => {
-                    result.skipped_by_cooldown.push((
-                        dependency.image.clone(),
-                        dependency.tag.clone(),
-                        skipped_version,
-                        skipped_published_at,
-                    ));
-                    continue;
-                }
-            };
-            if !options.allows_bump(&dependency.tag, &selected) {
-                result.record_capped(&dependency.image, &dependency.tag, &selected, line_number);
-                continue;
-            }
-            replacements.push((dependency_idx, selected.clone()));
-            result.updated.push((
-                dependency.image.clone(),
-                dependency.tag.clone(),
-                selected.clone(),
+            if let Some(replacement) = resolve_image(
+                &dependency.image,
+                &dependency.version,
                 line_number,
-            ));
-            if let Some((skipped, published_at)) = held_back {
-                result.held_back.push((
-                    dependency.image.clone(),
-                    dependency.tag.clone(),
-                    selected,
-                    skipped,
-                    published_at,
-                ));
+                registry,
+                &options,
+                &mut result,
+            )
+            .await
+            {
+                replacements.push((dependency_idx, replacement));
             }
         }
 
@@ -810,14 +948,13 @@ impl Updater for DockerUpdater {
         Ok(dependencies
             .into_iter()
             .map(|dependency| {
-                let is_bumpable =
-                    !dependency.digest_pinned && Self::numeric_segments(&dependency.tag).is_some();
+                let is_alignable = is_alignable(&dependency.version);
                 ParsedDependency::new(
                     dependency.image,
-                    dependency.tag,
+                    dependency.version,
                     Some(dependency.line_idx + 1),
                 )
-                .with_bumpable(is_bumpable)
+                .with_bumpable(is_alignable)
             })
             .collect())
     }
@@ -879,9 +1016,9 @@ mod tests {
         assert!(warnings.is_empty());
         assert_eq!(dependencies.len(), 2);
         assert_eq!(dependencies[0].image, "rust");
-        assert_eq!(dependencies[0].tag, "1.90-alpine");
+        assert_eq!(dependencies[0].version, "1.90-alpine");
         assert_eq!(dependencies[1].image, "registry.example.com:5000/team/app");
-        assert_eq!(dependencies[1].tag, "2.4.1");
+        assert_eq!(dependencies[1].version, "2.4.1");
     }
 
     #[test]
@@ -892,9 +1029,9 @@ mod tests {
         assert!(warnings.is_empty());
         assert_eq!(dependencies.len(), 2);
         assert_eq!(dependencies[0].image, "ghcr.io/acme/api");
-        assert_eq!(dependencies[0].tag, "1.2.3");
+        assert_eq!(dependencies[0].version, "1.2.3");
         assert_eq!(dependencies[1].image, "postgres");
-        assert_eq!(dependencies[1].tag, "17.4");
+        assert_eq!(dependencies[1].version, "17.4");
     }
 
     #[test]
@@ -946,14 +1083,14 @@ mod tests {
     }
 
     #[test]
-    fn digest_pins_and_variable_froms_are_reported_not_rewritten() {
+    fn a_digest_belongs_to_the_version_and_variable_froms_are_reported() {
         let updater = DockerUpdater::new().with_verbose(true);
-        let (dependencies, warnings) = updater.parse_dockerfile(
-            "ARG BASE=alpine:3.22\nFROM $BASE\nFROM alpine:3.22@sha256:deadbeef\n",
-        );
+        let (dependencies, warnings) = updater.parse_dockerfile(&format!(
+            "ARG BASE=alpine:3.22\nFROM $BASE\nFROM alpine:3.22@{OLD}\n"
+        ));
         assert_eq!(warnings.len(), 1);
         assert_eq!(dependencies.len(), 1);
-        assert!(dependencies[0].digest_pinned);
+        assert_eq!(dependencies[0].version, format!("3.22@{OLD}"));
     }
 
     #[test]
@@ -992,64 +1129,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn only_a_services_own_image_key_names_its_image() {
-        let content = "services:\n  app:\n    environment:\n      image: redis:6379\n    image: nginx:1.24\n    labels:\n        image: postgres:16\n\n  db:\n      image: mariadb:11.4\n";
-        let (dependencies, warnings) = DockerUpdater::new().parse_compose(content);
-        let found: Vec<_> = dependencies.iter().map(|d| d.image.as_str()).collect();
-        assert_eq!(found, ["nginx", "mariadb"]);
-        assert!(warnings.is_empty());
-    }
-
-    /// The tag written for `acme/app:current` when `candidates`, oldest first
-    /// and each with its age in days, wait out a cooldown of a week.
-    async fn moved_under_a_weeks_cooldown(current: &str, candidates: &[(&str, i64)]) -> String {
-        let now = chrono::Utc::now();
-        let key = DockerRegistry::lookup_key("acme/app", current);
-        let mut registry =
-            MockRegistry::new("docker").with_version(&key, candidates.last().unwrap().0);
-        for (tag, days) in candidates {
-            registry = registry.with_version_meta(
-                &key,
-                tag,
-                Some(now - chrono::Duration::days(*days)),
-                false,
-                tag.contains("-rc"),
-            );
-        }
-        let mut options = UpdateOptions::new(false, false);
-        options.cooldown_policy = Some(
-            crate::cooldown::CooldownPolicy {
-                default: chrono::Duration::days(7),
-                ..Default::default()
-            }
-            .into(),
-        );
-        options.cooldown_now = Some(now);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("Dockerfile");
-        std::fs::write(&path, format!("FROM acme/app:{current}\n")).unwrap();
-        DockerUpdater::new()
-            .update(&path, &registry, options)
-            .await
-            .unwrap();
-        let written = std::fs::read_to_string(&path).unwrap();
-        written.trim().rsplit(':').next().unwrap().to_string()
-    }
-
-    #[tokio::test]
-    async fn a_cooldown_keeps_the_whole_channel_in_reach() {
-        let mut written = Vec::new();
-        for (current, candidates) in [
-            ("1.2.3", vec![("1.3.0", 30), ("2.0.0", 30)]),
-            ("1.2-rc", vec![("1.3-rc", 30)]),
-            ("9jdk", vec![("10jdk", 30), ("11jdk", 1)]),
-        ] {
-            written.push(moved_under_a_weeks_cooldown(current, &candidates).await);
-        }
-        assert_eq!(written, ["2.0.0", "1.3-rc", "10jdk"]);
-    }
-
     #[tokio::test]
     async fn a_package_the_filter_leaves_out_is_not_counted_as_current() {
         let dir = tempfile::tempdir().unwrap();
@@ -1064,5 +1143,415 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.unchanged, 1);
+    }
+
+    #[tokio::test]
+    async fn a_number_glued_to_its_variant_is_held_by_the_cooldown() {
+        let now = chrono::Utc::now();
+        let key = DockerRegistry::lookup_key("acme/app", "9jdk");
+        let registry = latest("9jdk", "11jdk")
+            .with_version_meta(
+                &key,
+                "10jdk",
+                Some(now - chrono::Duration::days(30)),
+                false,
+                false,
+            )
+            .with_version_meta(
+                &key,
+                "11jdk",
+                Some(now - chrono::Duration::days(1)),
+                false,
+                false,
+            );
+        let mut options = UpdateOptions::new(false, false);
+        options.cooldown_policy = Some(
+            crate::cooldown::CooldownPolicy {
+                default: chrono::Duration::days(7),
+                ..Default::default()
+            }
+            .into(),
+        );
+        options.cooldown_now = Some(now);
+        let (target, result) = resolve("9jdk", &registry, &options).await;
+        assert_eq!(target.as_deref(), Some("10jdk"));
+        assert_eq!(result.held_back.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_cooldown_does_not_confine_a_tag_to_its_major() {
+        let now = chrono::Utc::now();
+        let key = DockerRegistry::lookup_key("acme/app", "1.2.3");
+        let mut registry = latest("1.2.3", "2.0.0");
+        for version in ["1.3.0", "2.0.0"] {
+            registry = registry.with_version_meta(
+                &key,
+                version,
+                Some(now - chrono::Duration::days(30)),
+                false,
+                false,
+            );
+        }
+        let mut options = UpdateOptions::new(false, false);
+        options.cooldown_policy = Some(
+            crate::cooldown::CooldownPolicy {
+                default: chrono::Duration::days(7),
+                ..Default::default()
+            }
+            .into(),
+        );
+        options.cooldown_now = Some(now);
+        let (target, _) = resolve("1.2.3", &registry, &options).await;
+        assert_eq!(target.as_deref(), Some("2.0.0"));
+    }
+
+    const OLD: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const NEW: &str = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    async fn resolve(
+        version: &str,
+        registry: &MockRegistry,
+        options: &UpdateOptions,
+    ) -> (Option<String>, UpdateResult) {
+        let mut result = UpdateResult::default();
+        let target =
+            resolve_image("acme/app", version, Some(1), registry, options, &mut result).await;
+        (target, result)
+    }
+
+    fn latest(tag: &str, latest: &str) -> MockRegistry {
+        MockRegistry::new("docker")
+            .with_version(&DockerRegistry::lookup_key("acme/app", tag), latest)
+    }
+
+    #[tokio::test]
+    async fn a_newer_tag_brings_its_own_digest() {
+        let registry = latest("1.2", "1.3").with_resolved_ref("acme/app", "1.3", NEW);
+        let options = UpdateOptions::new(false, false);
+        let (target, result) = resolve(&format!("1.2@{OLD}"), &registry, &options).await;
+        assert_eq!(target.unwrap(), format!("1.3@{NEW}"));
+        assert_eq!(result.updated.len(), 1);
+
+        // Without the digest there is nothing safe to write.
+        let registry = latest("1.2", "1.3").with_unavailable_ref("acme/app", "1.3");
+        let (target, result) = resolve(&format!("1.2@{OLD}"), &registry, &options).await;
+        assert_eq!(target, None);
+        assert!(result.updated.is_empty());
+        assert_eq!(result.errors.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_rebuilt_tag_refreshes_its_digest_and_an_unchanged_one_does_not() {
+        let options = UpdateOptions::new(false, false);
+        for tag in ["1.2", "latest"] {
+            let registry = latest(tag, tag).with_resolved_ref("acme/app", tag, NEW);
+            let (target, _) = resolve(&format!("{tag}@{OLD}"), &registry, &options).await;
+            assert_eq!(target.unwrap(), format!("{tag}@{NEW}"));
+            let (target, result) = resolve(&format!("{tag}@{NEW}"), &registry, &options).await;
+            assert_eq!(target, None);
+            assert_eq!(result.unchanged, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn versions_that_name_no_channel_are_reported_without_a_lookup() {
+        let registry = MockRegistry::new("docker");
+        let options = UpdateOptions::new(false, false);
+        for (version, reason) in [
+            (OLD.to_string(), "digest-pin"),
+            ("1.2@sha512:abc".to_string(), "digest-pin"),
+            ("latest".to_string(), "floating-tag"),
+        ] {
+            let (target, result) = resolve(&version, &registry, &options).await;
+            assert_eq!(target, None);
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            assert_eq!(result.skipped[0].reason, reason, "{version}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_digest_refresh_waits_for_the_cooldown_on_the_tag() {
+        let now = chrono::Utc::now();
+        let key = DockerRegistry::lookup_key("acme/app", "latest");
+        let policy = |strict| crate::cooldown::CooldownPolicy {
+            default: chrono::Duration::days(7),
+            strict,
+            ..Default::default()
+        };
+        let options = |strict| {
+            let mut options = UpdateOptions::new(false, false);
+            options.cooldown_policy = Some(policy(strict).into());
+            options.cooldown_now = Some(now);
+            options
+        };
+        let dated = |days| {
+            MockRegistry::new("docker")
+                .with_resolved_ref("acme/app", "latest", NEW)
+                .with_version_meta(
+                    &key,
+                    "latest",
+                    Some(now - chrono::Duration::days(days)),
+                    false,
+                    false,
+                )
+        };
+        let current = format!("latest@{OLD}");
+        let (target, result) = resolve(&current, &dated(1), &options(false)).await;
+        assert_eq!(target, None);
+        assert_eq!(result.skipped_by_cooldown[0].2, format!("latest@{NEW}"));
+        let (target, _) = resolve(&current, &dated(8), &options(true)).await;
+        assert_eq!(target.unwrap(), format!("latest@{NEW}"));
+
+        let undated = MockRegistry::new("docker").with_resolved_ref("acme/app", "latest", NEW);
+        assert!(
+            resolve(&current, &undated, &options(false))
+                .await
+                .0
+                .is_some()
+        );
+        assert!(
+            resolve(&current, &undated, &options(true))
+                .await
+                .0
+                .is_none()
+        );
+        let down = MockRegistry::new("docker")
+            .with_resolved_ref("acme/app", "latest", NEW)
+            .with_unavailable_versions(&key);
+        assert!(resolve(&current, &down, &options(false)).await.0.is_some());
+        let (target, result) = resolve(&current, &down, &options(true)).await;
+        assert_eq!(target, None);
+        assert_eq!(result.errors.len(), 1);
+        assert!(!result.errors[0].contains('\u{1f}'), "{:?}", result.errors);
+    }
+
+    #[tokio::test]
+    async fn a_pinned_tag_keeps_the_digest_form() {
+        let registry = MockRegistry::new("docker").with_resolved_ref("acme/app", "1.1", NEW);
+        let options = |pin: &str| {
+            let mut options = UpdateOptions::new(false, false);
+            options.config = Some(std::sync::Arc::new(
+                toml::from_str(&format!("[pin]\n\"acme/app\" = \"{pin}\"\n")).unwrap(),
+            ));
+            options
+        };
+        let current = format!("1.2@{OLD}");
+        let (target, result) = resolve(&current, &registry, &options("1.1")).await;
+        assert_eq!(target.unwrap(), format!("1.1@{NEW}"));
+        assert_eq!(result.pinned.len(), 1);
+        let (target, result) = resolve(&current, &registry, &options("1.2")).await;
+        assert_eq!(target, None);
+        assert_eq!(result.unchanged, 1);
+
+        // `acme/app:@sha256:…` and `acme/app:sha256:…` are no references, so a
+        // digest alone cannot say what to write, not even for the image that
+        // already has it.
+        for version in ["1.2", &current] {
+            for pin in [
+                NEW.to_string(),
+                format!("@{NEW}"),
+                OLD.to_string(),
+                "1.3@sha256:deadbeef".to_string(),
+                "1.3 beta".to_string(),
+            ] {
+                let (target, result) = resolve(version, &registry, &options(&pin)).await;
+                assert_eq!(target, None, "{version} {pin}");
+                assert!(result.pinned.is_empty(), "{version} {pin}");
+                assert_eq!(result.skipped[0].status, SkipStatus::Blocked);
+                assert_eq!(result.skipped[0].reason, "digest-pin");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_held_tag_still_gets_its_own_rebuild() {
+        let now = chrono::Utc::now();
+        let registry = latest("1.2", "2.0")
+            .with_resolved_ref("acme/app", "1.2", NEW)
+            .with_version_meta(
+                &DockerRegistry::lookup_key("acme/app", "1.2"),
+                "2.0",
+                Some(now - chrono::Duration::days(1)),
+                false,
+                false,
+            )
+            .with_version_meta(
+                &DockerRegistry::lookup_key("acme/app", "1.2"),
+                "1.2",
+                Some(now - chrono::Duration::days(30)),
+                false,
+                false,
+            );
+        let capped = UpdateOptions::new(false, false).with_bump_filter(super::super::BumpFilter {
+            major: false,
+            minor: true,
+            patch: true,
+        });
+        let mut cooling = UpdateOptions::new(false, false);
+        cooling.cooldown_policy = Some(
+            crate::cooldown::CooldownPolicy {
+                default: chrono::Duration::days(7),
+                ..Default::default()
+            }
+            .into(),
+        );
+        cooling.cooldown_now = Some(now);
+        for options in [&capped, &cooling] {
+            let (target, result) = resolve(&format!("1.2@{OLD}"), &registry, options).await;
+            assert_eq!(target, Some(format!("1.2@{NEW}")));
+            assert_eq!(result.capped.len() + result.skipped_by_cooldown.len(), 1);
+            let (target, result) = resolve(&format!("1.2@{NEW}"), &registry, options).await;
+            assert_eq!(target, None);
+            assert_eq!(result.unchanged, 0, "a newer tag is waiting");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_prerelease_channel_moves_once_its_cooldown_has_passed() {
+        let now = chrono::Utc::now();
+        let registry = latest("1.2-rc", "1.3-rc").with_version_meta(
+            &DockerRegistry::lookup_key("acme/app", "1.2-rc"),
+            "1.3-rc",
+            Some(now - chrono::Duration::days(30)),
+            false,
+            true,
+        );
+        let mut options = UpdateOptions::new(false, false);
+        options.cooldown_policy = Some(
+            crate::cooldown::CooldownPolicy {
+                default: chrono::Duration::days(7),
+                ..Default::default()
+            }
+            .into(),
+        );
+        options.cooldown_now = Some(now);
+        let (target, result) = resolve("1.2-rc", &registry, &options).await;
+        assert_eq!(target.as_deref(), Some("1.3-rc"));
+        assert!(result.skipped_by_cooldown.is_empty());
+    }
+
+    #[test]
+    fn an_annotation_above_several_assignments_is_malformed() {
+        let outcomes =
+            dockerfile_annotations("# upd: docker alpine\nENV BASE=3.20 OTHER=alpine:3.20\n");
+        assert!(matches!(outcomes[0], ParseOutcome::Malformed(_)));
+        assert!(matches!(outcomes[1], ParseOutcome::None));
+        // `BASE` is empty here, not `OTHER=alpine:3.20`.
+        let outcomes =
+            dockerfile_annotations("# upd: docker alpine\nENV BASE= OTHER=alpine:3.20\n");
+        assert!(matches!(outcomes[0], ParseOutcome::Malformed(_)));
+    }
+
+    #[test]
+    fn only_a_services_own_image_key_names_its_image() {
+        let content = "services:\n  app:\n    environment:\n      image: redis:6379\n    image: nginx:1.24\n    labels:\n        image: postgres:16\n\n  db:\n      image: mariadb:11.4\n";
+        let (dependencies, warnings) = DockerUpdater::new().parse_compose(content);
+        let found: Vec<_> = dependencies.iter().map(|d| d.image.as_str()).collect();
+        assert_eq!(found, ["nginx", "mariadb"]);
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn jinja_templates_are_parsed_like_the_compose_files_they_render() {
+        let content = "services:\n{% if tunnel %}\n  tunnel:\n    image: cloudflare/cloudflared:{{ tunnel_tag | default('2026.10.5') }}\n{% endif %}\n  cadvisor:\n    image: {{ prefix | default('') }}ghcr.io/google/cadvisor:v0.60.6\n  web:\n    image: {{ web_image }}\n  cache:\n    image: acme/cache:{{ cache_tag }}\n";
+        let (dependencies, warnings) = DockerUpdater::new().parse_compose(content);
+        let found: Vec<_> = dependencies
+            .iter()
+            .map(|d| (d.image.as_str(), d.version.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("cloudflare/cloudflared", "2026.10.5"),
+                ("ghcr.io/google/cadvisor", "v0.60.6")
+            ]
+        );
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].starts_with("line 9:"), "{warnings:?}");
+        assert!(
+            warnings[0].contains("# upd: docker <image>"),
+            "{warnings:?}"
+        );
+        for name in [
+            "docker-compose.yml.j2",
+            "compose.prod.yaml.jinja2",
+            "compose.yml.jinja",
+        ] {
+            assert_eq!(
+                FileType::detect(std::path::Path::new(name)),
+                Some(FileType::DockerCompose),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            FileType::detect(std::path::Path::new("values.yml.j2")),
+            None
+        );
+    }
+
+    #[test]
+    fn only_plain_numeric_tags_can_be_aligned() {
+        assert!(is_alignable("1.2-alpine"));
+        for version in ["latest", &format!("1.2@{OLD}"), OLD] {
+            assert!(!is_alignable(version), "{version}");
+        }
+    }
+
+    #[tokio::test]
+    async fn docker_annotations_update_variables_in_any_file() {
+        use crate::updater::{AnnotatedUpdater, RegistrySet, update_with_annotations};
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let registry = || {
+            MockRegistry::new("docker")
+                .with_version(&DockerRegistry::lookup_key("acme/app", "1.2"), "2.0")
+                .with_resolved_ref("acme/app", "latest", NEW)
+        };
+        let annotated = || {
+            AnnotatedUpdater::new(RegistrySet::with_single(
+                AnnotationSource::Docker,
+                Arc::new(registry()),
+            ))
+        };
+        let path = dir.path().join("vars.yml");
+        let content = format!(
+            "app: \"1.2\" # upd: docker acme/app\nimage: acme/app:1.2 # upd: docker acme/app\nrolling: latest@{OLD} # upd: docker acme/app\n"
+        );
+        std::fs::write(&path, &content).unwrap();
+        let options = UpdateOptions::new(false, false);
+        let result = annotated()
+            .update(&path, &registry(), options)
+            .await
+            .unwrap();
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            content.replace("1.2", "2.0").replace(OLD, NEW)
+        );
+        assert_eq!(result.updated.len(), 3);
+        for index in 0..3 {
+            assert_eq!(result.update_context[&index].lang, Lang::Docker);
+        }
+
+        let path = dir.path().join("Dockerfile");
+        std::fs::write(
+            &path,
+            "# upd: docker acme/app\nARG BASE=acme/app:1.2\nFROM $BASE\n",
+        )
+        .unwrap();
+        let result = update_with_annotations(
+            &DockerUpdater::new(),
+            &annotated(),
+            &path,
+            &registry(),
+            UpdateOptions::new(false, false),
+        )
+        .await
+        .unwrap();
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "# upd: docker acme/app\nARG BASE=acme/app:2.0\nFROM $BASE\n"
+        );
     }
 }

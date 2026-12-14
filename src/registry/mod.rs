@@ -48,7 +48,7 @@ pub(crate) use terraform::matches_terraform_constraint;
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use reqwest::header::HeaderMap;
-use reqwest::{Client, Response};
+use reqwest::{Client, Method, Response};
 use std::time::Duration;
 
 /// Maximum number of retry attempts for failed HTTP requests
@@ -81,10 +81,22 @@ pub async fn get_with_retry_and_headers(
     url: &str,
     headers: Option<&HeaderMap>,
 ) -> anyhow::Result<Response> {
+    request_with_retry(client, Method::GET, url, headers).await
+}
+
+/// [`get_with_retry_and_headers`] for any method without a body. A registry
+/// answers some questions in the headers alone, which a `HEAD` reads without
+/// the download.
+pub(crate) async fn request_with_retry(
+    client: &Client,
+    method: Method,
+    url: &str,
+    headers: Option<&HeaderMap>,
+) -> anyhow::Result<Response> {
     let mut last_error = None;
 
     for attempt in 0..MAX_RETRIES {
-        let mut request = client.get(url);
+        let mut request = client.request(method.clone(), url);
         if let Some(headers) = headers {
             request = request.headers(headers.clone());
         }
@@ -591,15 +603,15 @@ pub trait Registry: Send + Sync {
     /// an `Err`, which is a different fact and must stay distinguishable.
     async fn list_ref_names(&self, package: &str) -> Result<Vec<String>>;
 
-    /// Resolve a Git ref to the immutable commit SHA it currently identifies.
+    /// Resolve a movable name to the immutable content it identifies now: a Git
+    /// ref to its commit SHA, a container tag to its `sha256:` manifest digest.
     ///
-    /// A registry that does not expose Git refs answers
-    /// `ref_resolution_unsupported()`. The GitHub Actions updater uses this only
-    /// for its opt-in SHA-pin mode, where silently falling back to a mutable tag
-    /// would weaken the caller's supply-chain protection.
+    /// A registry without such names answers `ref_resolution_unsupported()`.
+    /// Callers write the result as a pin, where silently falling back to the
+    /// movable name would weaken the supply-chain protection it exists for.
     ///
     /// An `Err` carrying [`RefNotFound`] means the repository answered that the
-    /// ref does not exist. Any other `Err` means the question went unanswered.
+    /// name does not exist. Any other `Err` means the question went unanswered.
     async fn resolve_ref_to_commit(&self, package: &str, reference: &str) -> Result<String>;
 
     /// List the tag names that point at `commit`, the inverse of

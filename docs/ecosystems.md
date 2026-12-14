@@ -348,20 +348,28 @@ is reported as unavailable for this ecosystem.
 
 - `Dockerfile` and `Dockerfile.*` (`FROM` references, including multi-stage files)
 - `compose.yml`, `compose.yaml`, `docker-compose.yml`, `docker-compose.yaml`, and
-  their named variants such as `compose.production.yml`
+  their named variants such as `compose.production.yml`. Jinja templates of these
+  (`docker-compose.yml.j2`, also `.jinja` and `.jinja2`) are read as they are
 - Updates numeric tag channels while preserving their shape and suffix:
   `alpine:3.22` can move to `3.23`, and `rust:1.90-alpine` stays on the
   `*-alpine` channel
 - Supports Docker Hub shorthand, explicit registries and ports, quoted Compose
-  values, and defaults such as `${APP_IMAGE:-ghcr.io/acme/app:1.2.3}`
+  values, and literal defaults such as `${APP_IMAGE:-ghcr.io/acme/app:1.2.3}` or
+  `acme/app:{{ app_tag | default('1.2.3') }}`, which are updated in place
+- Updates `tag@sha256:digest` pins: a newer tag is written with its own digest,
+  and when the tag stays the same its digest is refreshed if the tag was rebuilt.
+  This also keeps a pinned floating tag such as `latest@sha256:...` current
+- Updates a version kept in a variable when the line that sets it is
+  [annotated](#annotated-files) with `# upd: docker <image>`
 - Queries Docker Hub and OCI Distribution-compatible registries. Reuses
   `docker login` credentials, configured credential helpers, and identity tokens
   for private images. GitHub Actions' repository token with `packages: read`
   remains a fallback for private GHCR images. Docker Hub lookups fall back to its
   OCI registry when the richer tag endpoint is unavailable. See
   [Docker authentication](private-registries.md#docker--oci-registries)
-- Reports floating tags such as `latest`, runtime-only variables, and digest
-  pins explicitly instead of guessing or claiming they are current
+- Reports floating tags such as `latest`, variables without a default, and
+  digests without a tag explicitly instead of guessing or claiming they are
+  current. A Dockerfile's `FROM $BASE` is named only with `--verbose`
 - Dockerfiles support a standalone `# upd: pypi uv` comment immediately above
   a single-line `ARG UV_VERSION=0.9.30` or `ENV UV_VERSION=0.9.30` assignment.
   Renovate comments (`# renovate: datasource=pypi depName=uv`) work too. Inline
@@ -372,10 +380,25 @@ is reported as unavailable for this ecosystem.
 Docker image tags are mutable registry labels, not package releases. `upd`
 therefore follows the exact numeric channel already chosen in the file and does
 not cross between suffixes, precision levels, or `v`-prefixed and unprefixed
-tags. Updating `tag@sha256:digest` safely also requires resolving and verifying
-the replacement manifest digest. Digest-pin updates are unsupported in this
-release: they are reported as `not-examined`, are left unchanged without registry
-verification, and do not fail `--check --fail-on-blocked`.
+tags.
+
+A digest is read from the registry's manifest for that tag. For a multi-platform
+image it is the digest of the image index, so a pin that named one platform's
+manifest moves to the index. If the digest cannot be read, the line is left alone
+and the run reports an error; `upd` never drops a digest. A refresh under an
+unchanged tag is a `revision`, not a version bump: `--max-bump` lets it through,
+`--strict-bump` holds it, a newer tag held by the ceiling or the cooldown does
+not stop it, and a [cooldown](configuration.md) counts from the
+tag's last push where the registry publishes that date (Docker Hub does).
+
+A digest without a tag (`alpine@sha256:...`) names no channel to follow. It is
+reported as `not-examined`, left unchanged without a registry lookup, and does
+not fail `--check --fail-on-blocked`. Write `alpine:3.22@sha256:...` to have it
+updated. A `[pin]` likewise needs a tag (`"3.22"` or `"3.22@sha256:..."`); one
+that names only a digest, or is not a valid tag, is reported as `blocked`. An image already at its pinned
+tag is held exactly as written: its digest is not refreshed. `upd align` leaves
+every digest pin alone and never raises one variant to another, such as
+`1.24-alpine` to `1.25`.
 
 ## Linked release checksums
 
@@ -771,7 +794,8 @@ NODE_VERSION := 22.11.0  # upd: npm node
 ```
 
 - Syntax: `upd: <source> <package> [id=<name>]` in a `#` or `//` comment
-- Sources: `pypi`, `npm`, `crates`, `go`, `rubygems`, `nuget`, `github-releases`
+- Sources: `pypi`, `npm`, `crates`, `go`, `rubygems`, `nuget`,
+  `github-releases`, `docker`
 - Otherwise-unrecognized files scanned by name: `Makefile`, `makefile`,
   `GNUmakefile`, `*.mk`, `justfile`, `Justfile`, `*.sh`, `*.bash`, `*.yml`,
   `*.yaml`. Any other file works when passed explicitly:
@@ -787,6 +811,12 @@ NODE_VERSION := 22.11.0  # upd: npm node
   [GitHub Actions](github-actions.md#annotated-versions-in-a-workflow)
 - The version on the line is found and rewritten in place, keeping a leading
   `v` and the line's own precision (`v2.60` becomes `v2.65`, not `v2.65.4`)
+- `docker` follows the image rules above instead: the tag keeps its channel, a
+  digest is updated with it, and the value may be a tag (`"3.0.0"`), a pinned tag
+  (`"latest@sha256:..."`) or the whole reference (`"acme/app:2.5.5"`). The
+  annotation names the image without its tag: `# upd: docker ghcr.io/acme/app`
+  and decides which image is looked up, also when the line names a mirror of it
+  (`registry.example.com/mirror/app:2.5.5`)
 - One package name may not appear under two different sources in the same file
 - Annotated GitHub releases can link SHA-256 values with
   `upd: checksum <key-or-id> asset=<filename>`; see

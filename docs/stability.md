@@ -217,7 +217,7 @@ only thing the update moves: the constraint needs no rewrite, the lock below it
 does, and regenerating that lock is the work the ceiling is holding back.
 
 Some writes carry no version step a level can select: a configured `[pin]`, a
-Nix flake revision, a `[normalize.pyproject]` rewrite of a requirement with no
+Nix flake revision, a refreshed container image digest, a `[normalize.pyproject]` rewrite of a requirement with no
 inclusive lower bound, a reshape that keeps the version, the `rvben/upd`
 self-pin in a workflow, and a release comment written beside a SHA pin. The
 ceiling does not hold these back, so `--only-bump major` still writes them.
@@ -227,7 +227,7 @@ Two runs that split the work by level, such as a major-only run beside a
 `--max-bump minor` run, then never both write the same change. Each held write
 is a `capped` entry with `reason: "strict-bump"` and `write` naming its kind
 (`pin`, `revision`, `unanchored`, `reshape`, `self-pin` or `annotation`).
-`bump` is `"revision"` for a flake revision and is omitted for a reshape, an
+`bump` is `"revision"` for a flake or digest revision and is omitted for a reshape, an
 annotation and an unanchored rewrite, none of which steps from one version to
 another. A lock-only version floor taken from `[pin]` is held the same way.
 Without `--strict-bump` none of this changes.

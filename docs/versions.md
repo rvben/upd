@@ -89,6 +89,15 @@ one immediately above its value:
 shinyhub_version: "0.11.16"  # upd: pypi shinyhub
 ```
 
+A container image version works the same way, with or without a digest. This
+covers a variable that a Compose template reads, and image references in files
+that are not Compose files:
+
+```yaml
+browserless_tag: "latest@sha256:0f1e..."        # upd: docker ghcr.io/browserless/chromium
+uptime_kuma_image: "louislam/uptime-kuma:2.5.5" # upd: docker louislam/uptime-kuma
+```
+
 Directory walks scan annotations in otherwise-unrecognized `Makefile`,
 `makefile`, `GNUmakefile`, `justfile`, `Justfile`, `*.mk`, `*.sh`, `*.bash`,
 `*.yml`, and `*.yaml` files. Any file passed explicitly is scanned as annotated.
@@ -113,7 +122,7 @@ ARG UV_VERSION=0.9.30
 
 Use `upd --apply` to update both image tags and annotated versions.
 `--lang annotated` selects annotations only; `--lang python` selects PyPI
-annotations, and `--lang docker` selects image tags only. Place the comment
+annotations, and `--lang docker` selects image tags and `docker` annotations. Place the comment
 immediately above a single-line `ARG` or `ENV` assignment. Docker treats inline
 `#` text as instruction arguments, so inline annotations are refused.
 Renovate comments such as `# renovate: datasource=pypi depName=uv` work too.

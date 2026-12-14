@@ -531,13 +531,15 @@ pub enum BumpKind {
     Major,
     Minor,
     Patch,
-    /// The same reference moved to a newer commit, as a Nix flake input does.
-    /// There is no version number to compare, so no ceiling applies: the
-    /// manifest names the branch or tag, and following it is what it asks for.
+    /// The same reference moved to newer content, as a Nix flake input moves to
+    /// another commit and a container tag to another digest. There is no version
+    /// number to compare, so no ceiling applies: the manifest names the branch
+    /// or tag, and following it is what it asks for.
     Revision,
 }
 
-/// Classify a version change as major / minor / patch.
+/// Classify a version change as major / minor / patch, or as a revision when a
+/// container tag moves to another digest.
 ///
 /// Parses the leading `major.minor.patch`, tolerating a leading `v` and
 /// missing segments, and falls back to `Patch` for anything unparseable or
@@ -574,6 +576,14 @@ pub fn classify_bump(old: &str, new: &str) -> BumpKind {
         let minor = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
         let patch = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
         Some((major, minor, patch))
+    }
+    // One container tag at another digest is a rebuild, not another version.
+    if let (Some((old_tag, old_digest)), Some((new_tag, new_digest))) =
+        (old.split_once("@sha256:"), new.split_once("@sha256:"))
+        && old_tag == new_tag
+        && old_digest != new_digest
+    {
+        return BumpKind::Revision;
     }
     let (Some((om, oi, op)), Some((nm, ni, np))) = (parse(old), parse(new)) else {
         return BumpKind::Patch;
@@ -1718,14 +1728,15 @@ impl FileType {
             return Some(FileType::Dockerfile);
         }
 
-        if matches!(
-            file_name.to_ascii_lowercase().as_str(),
-            "compose.yml" | "compose.yaml" | "docker-compose.yml" | "docker-compose.yaml"
-        ) || ((file_name.to_ascii_lowercase().starts_with("compose.")
-            || file_name
-                .to_ascii_lowercase()
-                .starts_with("docker-compose."))
-            && (file_name.ends_with(".yml") || file_name.ends_with(".yaml")))
+        // `compose.yaml`, `docker-compose.prod.yml`, and the Jinja templates
+        // that render to them.
+        let compose_name = file_name.to_ascii_lowercase();
+        let compose_name = [".j2", ".jinja2", ".jinja"]
+            .iter()
+            .find_map(|extension| compose_name.strip_suffix(extension))
+            .unwrap_or(&compose_name);
+        if (compose_name.starts_with("compose.") || compose_name.starts_with("docker-compose."))
+            && (compose_name.ends_with(".yml") || compose_name.ends_with(".yaml"))
         {
             return Some(FileType::DockerCompose);
         }
@@ -2115,15 +2126,7 @@ async fn apply_cooldown_inner(
             }
             return (
                 CooldownOutcome::Unchanged(latest.to_string()),
-                Some(CooldownNote {
-                    key: format!("{ecosystem}:lookup-failed"),
-                    // The cause names the package it happened to, so the wording
-                    // says this is one occurrence: every other package on the
-                    // ecosystem meets the same condition and reports no note.
-                    message: format!(
-                        "cooldown not applied for {ecosystem}: a publish date lookup failed ({error})"
-                    ),
-                }),
+                Some(lookup_failed_note(ecosystem, &error)),
             );
         }
     };
@@ -2219,6 +2222,90 @@ async fn apply_cooldown_inner(
             } else {
                 no_publish_dates_note(ecosystem)
             }),
+        ),
+    }
+}
+
+/// Whether a reference may move to what its own unchanged tag names now.
+#[derive(Debug)]
+pub(crate) enum RefreshCooldown {
+    /// No cooldown applies, or the tag was last pushed long enough ago.
+    Elapsed,
+    /// Pushed too recently, or, under a strict policy, at an unknown time.
+    TooNew(Option<DateTime<Utc>>),
+    /// A strict policy needs the date and the lookup did not answer.
+    LookupFailed(String),
+}
+
+/// Apply the cooldown to a tag whose content changed. No version is selected,
+/// so this only asks how long ago `tag` was pushed.
+pub(crate) async fn apply_refresh_cooldown(
+    registry: &dyn Registry,
+    package: &str,
+    tag: &str,
+    options: &UpdateOptions,
+) -> (RefreshCooldown, Option<CooldownNote>) {
+    let ecosystem = registry.name();
+    let Some(policy) = options.cooldown_policy.as_ref() else {
+        return (RefreshCooldown::Elapsed, None);
+    };
+    let lang = cooldown_lang_key(options.cooldown_lang, ecosystem);
+    let cooldown = policy.effective_for(ecosystem, lang);
+    if cooldown <= chrono::Duration::zero() {
+        return (RefreshCooldown::Elapsed, None);
+    }
+    let versions = match registry
+        .list_versions_for_cooldown(package, policy.strict)
+        .await
+    {
+        Ok(versions) => versions,
+        Err(error) if policy.strict => {
+            return (
+                RefreshCooldown::LookupFailed(format!(
+                    "strict cooldown publication date lookup failed ({error})"
+                )),
+                None,
+            );
+        }
+        Err(error) => {
+            return (
+                RefreshCooldown::Elapsed,
+                Some(lookup_failed_note(ecosystem, &error)),
+            );
+        }
+    };
+    let published_at = versions
+        .iter()
+        .find(|version| version.version == tag)
+        .and_then(|version| version.published_at);
+    let now = options.cooldown_now.unwrap_or_else(Utc::now);
+    match published_at {
+        Some(published_at) if now - published_at < cooldown => {
+            (RefreshCooldown::TooNew(Some(published_at)), None)
+        }
+        Some(_) => (RefreshCooldown::Elapsed, None),
+        None if policy.strict => (
+            RefreshCooldown::TooNew(None),
+            Some(strict_cooldown_note(
+                ecosystem,
+                "candidate publication date unavailable",
+            )),
+        ),
+        None => (
+            RefreshCooldown::Elapsed,
+            Some(no_publish_dates_note(ecosystem)),
+        ),
+    }
+}
+
+/// The publish date question went unanswered. The cause names the package it
+/// happened to, so the wording says this is one occurrence: every other package
+/// on the ecosystem meets the same condition and reports no note.
+fn lookup_failed_note(ecosystem: &str, error: &anyhow::Error) -> CooldownNote {
+    CooldownNote {
+        key: format!("{ecosystem}:lookup-failed"),
+        message: format!(
+            "cooldown not applied for {ecosystem}: a publish date lookup failed ({error})"
         ),
     }
 }

@@ -27,6 +27,7 @@ pub enum AnnotationSource {
     RubyGems,
     NuGet,
     GitHubReleases,
+    Docker,
 }
 
 impl AnnotationSource {
@@ -37,7 +38,7 @@ impl AnnotationSource {
     /// this rather than restating the list, so a new source reaches them by
     /// being added here. `from_token` is the parser's own list and
     /// `every_source_round_trips_through_its_token` holds the two together.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::PyPi,
         Self::Npm,
         Self::Crates,
@@ -45,6 +46,7 @@ impl AnnotationSource {
         Self::RubyGems,
         Self::NuGet,
         Self::GitHubReleases,
+        Self::Docker,
     ];
 
     /// The canonical `<source>` token, as it should be written in an annotation.
@@ -57,6 +59,7 @@ impl AnnotationSource {
             Self::RubyGems => "rubygems",
             Self::NuGet => "nuget",
             Self::GitHubReleases => "github-releases",
+            Self::Docker => "docker",
         }
     }
 
@@ -71,6 +74,7 @@ impl AnnotationSource {
             Self::RubyGems => "rubygems",
             Self::NuGet => "nuget",
             Self::GitHubReleases => "github-releases",
+            Self::Docker => "docker",
         }
     }
 
@@ -84,6 +88,7 @@ impl AnnotationSource {
             Self::RubyGems => Lang::Ruby,
             Self::NuGet => Lang::DotNet,
             Self::GitHubReleases => Lang::GithubReleases,
+            Self::Docker => Lang::Docker,
         }
     }
 
@@ -96,6 +101,7 @@ impl AnnotationSource {
             "rubygems" => Some(Self::RubyGems),
             "nuget" => Some(Self::NuGet),
             "github-releases" => Some(Self::GitHubReleases),
+            "docker" => Some(Self::Docker),
             _ => None,
         }
     }
@@ -111,6 +117,20 @@ pub struct Annotation {
     /// Byte offset of the first unquoted comment introducer on the line. Only bytes
     /// before this are searched for a version token.
     pub comment_start: usize,
+}
+
+impl Annotation {
+    /// Where the annotated line holds the version this annotation governs.
+    /// Both write paths ask here, so neither can write what the other did not
+    /// read.
+    pub fn version_spans(&self, raw: &str) -> Vec<Range<usize>> {
+        match self.source {
+            AnnotationSource::Docker => {
+                crate::image_reference::annotated_spans(&raw[..self.comment_start], &self.package)
+            }
+            _ => version_spans(raw, self.comment_start),
+        }
+    }
 }
 
 /// A SHA-256 value linked to an annotated version's key or explicit identity.
@@ -832,9 +852,32 @@ mod tests {
 
     #[test]
     fn an_unsupported_source_is_named() {
-        let reason = malformed("X = 1.0 # upd: docker library/redis");
-        assert_eq!(reason, "unsupported source 'docker'");
+        let reason = malformed("X = 1.0 # upd: helm bitnami/redis");
+        assert_eq!(reason, "unsupported source 'helm'");
         assert!(reason.starts_with(UNSUPPORTED_SOURCE_PREFIX));
+    }
+
+    #[test]
+    fn a_docker_annotation_spans_the_tag_and_digest() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        for (value, version) in [
+            (format!("\"latest@{digest}\""), format!("latest@{digest}")),
+            (format!("3.0.0@{digest}"), format!("3.0.0@{digest}")),
+            (
+                "louislam/uptime-kuma:2.5.5".to_string(),
+                "2.5.5".to_string(),
+            ),
+        ] {
+            for comment in ["upd: docker", "renovate: datasource=docker depName="] {
+                let separator = if comment.ends_with('=') { "" } else { " " };
+                let line = format!("tag: {value}  # {comment}{separator}louislam/uptime-kuma");
+                let annotation = found(&line);
+                assert_eq!(annotation.source, AnnotationSource::Docker);
+                let spans = annotation.version_spans(&line);
+                assert_eq!(spans.len(), 1, "{line}");
+                assert_eq!(&line[spans[0].clone()], version);
+            }
+        }
     }
 
     #[test]

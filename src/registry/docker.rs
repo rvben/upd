@@ -1,18 +1,29 @@
 use super::docker_credentials::{Credential, Credentials};
 use super::{
-    GitHubReleasesRegistry, Registry, TagsAtCommit, VersionMeta, get_with_retry, no_ref_names,
-    ref_resolution_unsupported, tags_at_commit_unsupported,
+    GitHubReleasesRegistry, RefNotFound, Registry, TagsAtCommit, VersionMeta, get_with_retry,
+    no_ref_names, request_with_retry, tags_at_commit_unsupported,
 };
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
-use reqwest::Client;
-use reqwest::header::{LINK, WWW_AUTHENTICATE};
+use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue, LINK, WWW_AUTHENTICATE};
+use reqwest::{Client, Method, Response, StatusCode};
 use serde::Deserialize;
 use std::time::Duration;
 
 const LOOKUP_SEPARATOR: char = '\u{1f}';
-const MAX_PAGES: usize = 100;
+/// A registry that never stops paginating must not hang a run. Images built per
+/// commit and pull request list hundreds of thousands of tags, so the bound is
+/// far above what a listing needs.
+const MAX_PAGES: usize = 1000;
+
+/// Every manifest form a tag can name. The index forms come first: without them
+/// a registry may answer for a single platform, whose digest is not the tag's.
+const MANIFEST_TYPES: &str = "application/vnd.oci.image.index.v1+json, \
+     application/vnd.docker.distribution.manifest.list.v2+json, \
+     application/vnd.oci.image.manifest.v1+json, \
+     application/vnd.docker.distribution.manifest.v2+json";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ImageLocation {
@@ -26,6 +37,21 @@ pub(crate) struct TagPattern {
     pub(crate) prefix: String,
     pub(crate) segments: Vec<u64>,
     pub(crate) suffix: String,
+}
+
+impl ImageLocation {
+    /// Where the registry API answers for this image. Docker Hub serves it from
+    /// a host that image names do not mention.
+    fn api(&self) -> Self {
+        if !self.docker_hub {
+            return self.clone();
+        }
+        Self {
+            registry: "registry-1.docker.io".to_string(),
+            repository: self.repository.clone(),
+            docker_hub: false,
+        }
+    }
 }
 
 impl TagPattern {
@@ -167,6 +193,12 @@ impl DockerRegistry {
         format!("{image}{LOOKUP_SEPARATOR}{current_tag}")
     }
 
+    /// `message` with every lookup key in it written as the image reference it
+    /// stands for.
+    pub(crate) fn readable(message: &str) -> String {
+        message.replace(LOOKUP_SEPARATOR, ":")
+    }
+
     fn split_lookup_key(package: &str) -> Result<(&str, &str)> {
         package
             .split_once(LOOKUP_SEPARATOR)
@@ -251,6 +283,11 @@ impl DockerRegistry {
             let Some(next) = page.next else {
                 return Ok(tags);
             };
+            if next == url {
+                return Err(anyhow!(
+                    "Docker Hub tag listing for '{repository}' names a page as its own successor"
+                ));
+            }
             url = next;
         }
         Err(anyhow!(
@@ -445,90 +482,129 @@ impl DockerRegistry {
             .ok_or_else(|| anyhow!("Registry returned no bearer token"))
     }
 
-    async fn oci_tags(&self, location: &ImageLocation) -> Result<Vec<VersionMeta>> {
+    fn oci_url(&self, location: &ImageLocation, resource: &str) -> Result<url::Url> {
         let base = self
             .oci_base_override
             .clone()
             .unwrap_or_else(|| format!("https://{}", location.registry));
-        let initial_url = format!(
-            "{}/v2/{}/tags/list?n=1000",
+        let url = format!(
+            "{}/v2/{}/{resource}",
             base.trim_end_matches('/'),
             location.repository
         );
-        let mut url = url::Url::parse(&initial_url)
-            .with_context(|| format!("invalid registry URL '{initial_url}'"))?;
-        let mut bearer = None;
-        let mut basic: Option<Credential> = None;
+        url::Url::parse(&url).with_context(|| format!("invalid registry URL '{url}'"))
+    }
+
+    /// Send one registry API request, answering an authentication challenge with
+    /// the credentials configured for that registry. `headers` keeps the
+    /// authorization that worked, so a following request does not ask again.
+    async fn oci_request(
+        &self,
+        location: &ImageLocation,
+        method: Method,
+        url: &url::Url,
+        headers: &mut HeaderMap,
+    ) -> Result<Response> {
+        let response =
+            request_with_retry(&self.client, method.clone(), url.as_str(), Some(headers)).await?;
+        if response.status() != StatusCode::UNAUTHORIZED {
+            return Ok(response);
+        }
+        let challenges: Vec<&str> = response
+            .headers()
+            .get_all(WWW_AUTHENTICATE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        let credential = self.credentials.get(&location.registry).await?;
+        let authorization = if let Some(challenge) = challenges
+            .iter()
+            .find_map(|v| Self::parse_bearer_challenge(v))
+        {
+            let token = self
+                .bearer_token(location, url, challenge, credential.as_ref())
+                .await?;
+            format!("Bearer {token}")
+        } else if challenges.iter().any(|v| {
+            v.split_whitespace()
+                .next()
+                .is_some_and(|s| s.eq_ignore_ascii_case("basic"))
+        }) {
+            self.validate_token_url(url, url)?;
+            let Some(Credential::Basic(username, password)) = credential else {
+                return Err(anyhow!(
+                    "Registry '{}' requires username/password credentials; run docker login for this registry",
+                    location.registry
+                ));
+            };
+            format!(
+                "Basic {}",
+                STANDARD.encode(format!("{username}:{password}"))
+            )
+        } else {
+            return Err(anyhow!(
+                "Registry '{}' requires unsupported authentication",
+                location.registry
+            ));
+        };
+        let mut authorization = HeaderValue::from_str(&authorization).map_err(|_| {
+            anyhow!(
+                "Registry '{}' issued credentials that cannot be sent in a header",
+                location.registry
+            )
+        })?;
+        authorization.set_sensitive(true);
+        headers.insert(AUTHORIZATION, authorization);
+        request_with_retry(&self.client, method, url.as_str(), Some(headers)).await
+    }
+
+    /// The digest `tag` names now. For a multi-platform image this is the
+    /// digest of the index, so a pin on it works on every platform.
+    async fn manifest_digest(&self, location: &ImageLocation, tag: &str) -> Result<String> {
+        let url = self.oci_url(location, &format!("manifests/{tag}"))?;
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static(MANIFEST_TYPES));
+        let response = self
+            .oci_request(location, Method::HEAD, &url, &mut headers)
+            .await?;
+        let name = format!("{}/{}:{tag}", location.registry, location.repository);
+        match response.status() {
+            StatusCode::NOT_FOUND => {
+                return Err(
+                    RefNotFound::new(format!("container image '{name}' does not exist")).into(),
+                );
+            }
+            status if !status.is_success() => {
+                return Err(anyhow!(
+                    "Failed to fetch the digest of container image '{name}': HTTP {status}"
+                ));
+            }
+            _ => {}
+        }
+        response
+            .headers()
+            .get("docker-content-digest")
+            .and_then(|value| value.to_str().ok())
+            .filter(|digest| {
+                digest.strip_prefix("sha256:").is_some_and(|hex| {
+                    hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                })
+            })
+            .map(str::to_string)
+            .ok_or_else(|| {
+                anyhow!("Registry returned no valid digest for container image '{name}'")
+            })
+    }
+
+    async fn oci_tags(&self, location: &ImageLocation) -> Result<Vec<VersionMeta>> {
+        let mut url = self.oci_url(location, "tags/list?n=1000")?;
+        let mut headers = HeaderMap::new();
         let mut tags = Vec::new();
 
         for _ in 0..MAX_PAGES {
-            let mut response = if let Some(token) = &bearer {
-                self.client
-                    .get(url.clone())
-                    .bearer_auth(token)
-                    .send()
-                    .await
-                    .map_err(|e| e.without_url())?
-            } else if let Some(Credential::Basic(username, password)) = &basic {
-                self.client
-                    .get(url.clone())
-                    .basic_auth(username, Some(password))
-                    .send()
-                    .await
-                    .map_err(|e| e.without_url())?
-            } else {
-                get_with_retry(&self.client, url.as_str()).await?
-            };
-            if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-                let challenges: Vec<&str> = response
-                    .headers()
-                    .get_all(WWW_AUTHENTICATE)
-                    .iter()
-                    .filter_map(|v| v.to_str().ok())
-                    .collect();
-                let credential = self.credentials.get(&location.registry).await?;
-                if let Some(challenge) = challenges
-                    .iter()
-                    .find_map(|v| Self::parse_bearer_challenge(v))
-                {
-                    let token = self
-                        .bearer_token(location, &url, challenge, credential.as_ref())
-                        .await?;
-                    response = self
-                        .client
-                        .get(url.clone())
-                        .bearer_auth(&token)
-                        .send()
-                        .await
-                        .map_err(|e| e.without_url())?;
-                    bearer = Some(token);
-                } else if challenges.iter().any(|v| {
-                    v.split_whitespace()
-                        .next()
-                        .is_some_and(|s| s.eq_ignore_ascii_case("basic"))
-                }) {
-                    self.validate_token_url(&url, &url)?;
-                    let Some(Credential::Basic(username, password)) = credential else {
-                        return Err(anyhow!(
-                            "Registry '{}' requires username/password credentials; run docker login for this registry",
-                            location.registry
-                        ));
-                    };
-                    response = self
-                        .client
-                        .get(url.clone())
-                        .basic_auth(&username, Some(&password))
-                        .send()
-                        .await
-                        .map_err(|e| e.without_url())?;
-                    basic = Some(Credential::Basic(username, password));
-                } else {
-                    return Err(anyhow!(
-                        "Registry '{}' requires unsupported authentication",
-                        location.registry
-                    ));
-                }
-            }
+            let response = self
+                .oci_request(location, Method::GET, &url, &mut headers)
+                .await?;
             if !response.status().is_success() {
                 return Err(anyhow!(
                     "Failed to fetch container image '{}': HTTP {}",
@@ -558,6 +634,12 @@ impl DockerRegistry {
             let Some(next) = next else {
                 return Ok(tags);
             };
+            if next == url {
+                return Err(anyhow!(
+                    "OCI tag listing for '{}' names a page as its own successor",
+                    location.repository
+                ));
+            }
             url = next;
         }
         Err(anyhow!(
@@ -568,27 +650,25 @@ impl DockerRegistry {
 
     async fn channel_versions(&self, package: &str) -> Result<Vec<VersionMeta>> {
         let (image, current) = Self::split_lookup_key(package)?;
+        Self::select_channel(self.image_tags(image).await?, current)
+    }
+
+    async fn image_tags(&self, image: &str) -> Result<Vec<VersionMeta>> {
         let location = Self::image_location(image)?;
-        let tags = if location.docker_hub {
+        if location.docker_hub {
             match self.docker_hub_tags(&location.repository).await {
-                Ok(tags) => tags,
+                Ok(tags) => Ok(tags),
                 Err(hub_error) => {
-                    let oci_location = ImageLocation {
-                        registry: "registry-1.docker.io".to_string(),
-                        repository: location.repository.clone(),
-                        docker_hub: false,
-                    };
-                    self.oci_tags(&oci_location).await.map_err(|oci_error| {
+                    self.oci_tags(&location.api()).await.map_err(|oci_error| {
                         anyhow!(
                             "Docker Hub API lookup failed ({hub_error}); OCI fallback failed: {oci_error}"
                         )
-                    })?
+                    })
                 }
             }
         } else {
-            self.oci_tags(&location).await?
-        };
-        Self::select_channel(tags, current)
+            self.oci_tags(&location).await
+        }
     }
 }
 
@@ -616,7 +696,7 @@ impl Registry for DockerRegistry {
             .ok_or_else(|| {
                 anyhow!(
                     "No compatible Docker tags found for '{}'",
-                    package.replace(LOOKUP_SEPARATOR, ":")
+                    Self::readable(package)
                 )
             })
     }
@@ -639,7 +719,17 @@ impl Registry for DockerRegistry {
         package: &str,
         _strict: bool,
     ) -> Result<Vec<VersionMeta>> {
-        self.list_versions(package).await
+        let (image, current) = Self::split_lookup_key(package)?;
+        let tags = self.image_tags(image).await?;
+        if TagPattern::parse(current).is_some() {
+            return Self::select_channel(tags, current);
+        }
+        // A tag without a number has no channel, yet a digest pinned to it can
+        // still be refreshed, and that depends on when the tag was last pushed.
+        Ok(tags
+            .into_iter()
+            .filter(|tag| tag.version == current)
+            .collect())
     }
 
     async fn list_versions(&self, package: &str) -> Result<Vec<VersionMeta>> {
@@ -651,7 +741,8 @@ impl Registry for DockerRegistry {
     }
 
     async fn resolve_ref_to_commit(&self, package: &str, reference: &str) -> Result<String> {
-        Err(ref_resolution_unsupported(self.name(), package, reference))
+        let location = Self::image_location(package)?.api();
+        self.manifest_digest(&location, reference).await
     }
 
     async fn tags_at_commit(&self, _package: &str, _commit: &str) -> Result<TagsAtCommit> {
@@ -666,7 +757,6 @@ impl Registry for DockerRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reqwest::header::AUTHORIZATION;
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1151,5 +1241,150 @@ mod tests {
             registry.get_latest_version(&key).await.unwrap(),
             "1.98-alpine"
         );
+    }
+
+    #[tokio::test]
+    async fn a_tag_resolves_to_its_index_digest_with_a_header_only_request() {
+        use wiremock::matchers::header;
+        let server = MockServer::start().await;
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        Mock::given(method("HEAD"))
+            .and(path("/v2/library/alpine/manifests/3.22"))
+            .respond_with(ResponseTemplate::new(401).insert_header(
+                "www-authenticate",
+                format!(
+                    "Bearer realm=\"{}/token\",service=\"registry\"",
+                    server.uri()
+                ),
+            ))
+            .with_priority(10)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/token"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"token":"access"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("HEAD"))
+            .and(path("/v2/library/alpine/manifests/3.22"))
+            .and(header("authorization", "Bearer access"))
+            .and(|request: &wiremock::Request| {
+                request.headers.get(ACCEPT).is_some_and(|accept| {
+                    accept
+                        .to_str()
+                        .unwrap()
+                        .contains("application/vnd.oci.image.index.v1+json")
+                })
+            })
+            .respond_with(
+                ResponseTemplate::new(200).insert_header("docker-content-digest", digest.as_str()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let registry = DockerRegistry::with_api_url(server.uri());
+        assert_eq!(
+            registry
+                .resolve_ref_to_commit("alpine", "3.22")
+                .await
+                .unwrap(),
+            digest
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_tag_an_outage_and_an_unusable_digest_are_different_errors() {
+        let server = MockServer::start().await;
+        Mock::given(method("HEAD"))
+            .and(path("/v2/team/app/manifests/gone"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("HEAD"))
+            .and(path("/v2/team/app/manifests/down"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        Mock::given(method("HEAD"))
+            .and(path("/v2/team/app/manifests/odd"))
+            .respond_with(
+                ResponseTemplate::new(200).insert_header("docker-content-digest", "sha256:abc"),
+            )
+            .mount(&server)
+            .await;
+        let registry = DockerRegistry::with_api_url(server.uri());
+        let error = |tag: &'static str| {
+            let registry = &registry;
+            async move {
+                registry
+                    .resolve_ref_to_commit("ghcr.io/team/app", tag)
+                    .await
+                    .unwrap_err()
+            }
+        };
+        assert!(super::super::is_ref_not_found(&error("gone").await));
+        let down = error("down").await;
+        assert!(!super::super::is_ref_not_found(&down));
+        assert!(down.to_string().contains("503"), "{down}");
+        let odd = error("odd").await;
+        assert!(odd.to_string().contains("no valid digest"), "{odd}");
+    }
+
+    #[tokio::test]
+    async fn a_floating_tag_has_a_push_date_and_no_latest_version() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/repositories/acme/app/tags"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [
+                    {"name": "latest", "last_updated": "2026-01-01T00:00:00Z"},
+                    {"name": "1.0", "last_updated": "2026-01-02T00:00:00Z"}
+                ],
+                "next": null
+            })))
+            .mount(&server)
+            .await;
+        let registry = DockerRegistry::with_api_url(server.uri());
+        let key = DockerRegistry::lookup_key("acme/app", "latest");
+        let versions = registry
+            .list_versions_for_cooldown(&key, true)
+            .await
+            .unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].version, "latest");
+        assert!(versions[0].published_at.is_some());
+        assert!(registry.get_latest_version(&key).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_listing_of_more_than_a_hundred_pages_is_read_to_its_end() {
+        let server = MockServer::start().await;
+        let origin = server.uri();
+        Mock::given(method("GET"))
+            .and(path("/v2/repositories/acme/app/tags"))
+            .respond_with(move |request: &wiremock::Request| {
+                let page: usize = request
+                    .url
+                    .query_pairs()
+                    .find(|(key, _)| key == "page")
+                    .map_or(1, |(_, value)| value.parse().unwrap());
+                let next = (page < 150)
+                    .then(|| format!("{origin}/v2/repositories/acme/app/tags?page={}", page + 1));
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{"name": format!("1.{page}"), "last_updated": null}],
+                    "next": next
+                }))
+            })
+            .mount(&server)
+            .await;
+        let registry = DockerRegistry::with_api_url(server.uri());
+        let latest = registry
+            .get_latest_version_matching(&DockerRegistry::lookup_key("acme/app", "1.0"), "1.0")
+            .await
+            .unwrap_or_else(|error| panic!("{error:#}"));
+        assert_eq!(latest, "1.150");
     }
 }

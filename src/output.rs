@@ -388,8 +388,9 @@ pub struct UpdateSummary {
     pub updates_major: usize,
     pub updates_minor: usize,
     pub updates_patch: usize,
-    /// Locked commits moved along an unchanged reference (Nix flake inputs).
-    /// Disjoint from the three version levels.
+    /// References whose target moved while the reference itself did not: Nix
+    /// flake inputs and container image digests. Disjoint from the three
+    /// version levels.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub updates_revision: usize,
     /// Dependencies with nothing to update. Always present:

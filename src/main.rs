@@ -2594,6 +2594,7 @@ async fn run_update_with_github(
             &rubygems,
             &nuget,
             &github_releases,
+            &docker,
         )
     };
     let annotated_updater = Arc::new(AnnotatedUpdater::new(registry_set()));
@@ -6385,12 +6386,22 @@ fn apply_version_updates_with_checksums(
     };
 
     for (idx, update) in updates.iter().enumerate() {
-        let target_version = written_version(
-            file_type,
-            update.old_version,
-            update.new_version,
-            full_precision,
-        );
+        // An image version is approved as it will be written; a tag's spelling
+        // and its digest are not a precision to match.
+        let names_image = match update.expected_source {
+            Some(source) => source == AnnotationSource::Docker,
+            None => matches!(file_type, FileType::Dockerfile | FileType::DockerCompose),
+        };
+        let target_version = if names_image {
+            update.new_version.to_string()
+        } else {
+            written_version(
+                file_type,
+                update.old_version,
+                update.new_version,
+                full_precision,
+            )
+        };
 
         // A target equal to what the file already declares is not an edit: the
         // writer would produce the bytes that are there. Reporting it as a
@@ -7172,13 +7183,17 @@ fn apply_annotated_version_with_outcome(
         return false;
     }
 
-    let spans = annotation::version_spans(&line, annotation.comment_start);
+    let spans = annotation.version_spans(&line);
     let distinct = annotation::distinct_values(&line, &spans);
     if distinct.len() != 1 || distinct[0] != update.old_version {
         return false;
     }
 
-    let target = annotation::reapply_v_prefix(update.old_version, target_version);
+    let target = if annotation.source == AnnotationSource::Docker {
+        target_version.to_string()
+    } else {
+        annotation::reapply_v_prefix(update.old_version, target_version)
+    };
     document.lines[idx] = annotation::rewrite_spans(&line, &spans, &target);
     true
 }
@@ -10782,7 +10797,7 @@ mod output_tests {
         let temp = tempfile::tempdir().unwrap();
         let file = temp.path().join("Dockerfile");
         let config = temp.path().join("upd.toml");
-        let input = format!("FROM alpine:3.20@sha256:{}\n", "a".repeat(64));
+        let input = format!("FROM alpine@sha256:{}\n", "a".repeat(64));
         std::fs::write(&config, "").unwrap();
         std::fs::write(&file, &input).unwrap();
         let cli = Cli::try_parse_from([
@@ -11016,6 +11031,37 @@ mod output_tests {
     }
 
     #[test]
+    fn an_approved_image_version_is_written_as_proposed() {
+        let old = format!("v1.2@sha256:{}", "a".repeat(64));
+        let new = format!("v1.3@sha256:{}", "b".repeat(64));
+        for (content, file_type, line, source) in [
+            (
+                format!("tag: \"{old}\" # upd: docker acme/app\n"),
+                FileType::Annotated,
+                1,
+                Some(AnnotationSource::Docker),
+            ),
+            (
+                format!("FROM acme/app:{old} AS base\n"),
+                FileType::Dockerfile,
+                1,
+                None,
+            ),
+            (
+                format!("services:\n  app:\n    image: acme/app:{old}\n"),
+                FileType::DockerCompose,
+                3,
+                None,
+            ),
+        ] {
+            let edits = [annotated_edit("acme/app", &old, &new, line, source)];
+            let result = apply_version_updates(&content, &edits, file_type, false).unwrap();
+            assert_eq!(result.content, content.replace(&old, &new));
+            assert_eq!(result.applied_count(), 1);
+        }
+    }
+
+    #[test]
     fn dockerfile_interactive_apply_refuses_changed_annotation_or_value() {
         let edits = [annotated_edit(
             "uv",
@@ -11225,6 +11271,12 @@ mod output_tests {
             false,
         ));
 
+        let docker = Arc::new(CachedRegistry::new(
+            DockerRegistry::new(),
+            Arc::clone(&cache),
+            false,
+        ));
+
         let updater = AnnotatedUpdater::new(RegistrySet::resolving(
             &pypi,
             &npm,
@@ -11233,6 +11285,7 @@ mod output_tests {
             &rubygems,
             &nuget,
             &github_releases,
+            &docker,
         ));
         let result = updater
             .update(&file, pypi.as_ref(), UpdateOptions::new(false, false))
@@ -11719,6 +11772,7 @@ mod checksum_selection_tests {
                 api_url.to_string(),
                 None
             )),
+            &cached!(DockerRegistry::new()),
         ))
     }
 

@@ -531,7 +531,8 @@ async fn case(file_type: FileType, with_major: bool) -> Case {
         FileType::Dockerfile => Case {
             file_name: "Dockerfile",
             content: "FROM example/major-image:1.2.0\nFROM example/minor-image:1.2.0\n\
-                      FROM example/pinned-image:1.2.0\n"
+                      FROM example/pinned-image:1.2.0\n\
+                      FROM example/rebuilt-image:1.2.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
                 .to_string(),
             config: "[pin]\n\"example/pinned-image\" = \"1.2.5\"\n",
             runner: Runner::Dockerfile(
@@ -548,13 +549,24 @@ async fn case(file_type: FileType, with_major: bool) -> Case {
                     .with_version(
                         &DockerRegistry::lookup_key("example/pinned-image", "1.2.0"),
                         "3.0.0",
-                    ),
+                    )
+                    .with_version(
+                        &DockerRegistry::lookup_key("example/rebuilt-image", "1.2.0"),
+                        "1.2.0",
+                    )
+                    .with_resolved_ref("example/rebuilt-image", "1.2.0", "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
             ),
             major: Some("example/major-image"),
-            extras: vec![Extra {
-                package: "example/pinned-image",
-                kind: HeldWrite::Pin,
-            }],
+            extras: vec![
+                Extra {
+                    package: "example/pinned-image",
+                    kind: HeldWrite::Pin,
+                },
+                Extra {
+                    package: "example/rebuilt-image",
+                    kind: HeldWrite::Revision,
+                },
+            ],
             sha_updates: false,
             _servers: Vec::new(),
             _temp_dirs: Vec::new(),
@@ -563,7 +575,8 @@ async fn case(file_type: FileType, with_major: bool) -> Case {
             file_name: "docker-compose.yml",
             content: "services:\n  major:\n    image: example/major-image:1.2.0\n  \
                       minor:\n    image: example/minor-image:1.2.0\n  \
-                      pinned:\n    image: example/pinned-image:1.2.0\n"
+                      pinned:\n    image: example/pinned-image:1.2.0\n  \
+                      rebuilt:\n    image: example/rebuilt-image:1.2.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
                 .to_string(),
             config: "[pin]\n\"example/pinned-image\" = \"1.2.5\"\n",
             runner: Runner::Dockerfile(
@@ -580,13 +593,24 @@ async fn case(file_type: FileType, with_major: bool) -> Case {
                     .with_version(
                         &DockerRegistry::lookup_key("example/pinned-image", "1.2.0"),
                         "3.0.0",
-                    ),
+                    )
+                    .with_version(
+                        &DockerRegistry::lookup_key("example/rebuilt-image", "1.2.0"),
+                        "1.2.0",
+                    )
+                    .with_resolved_ref("example/rebuilt-image", "1.2.0", "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
             ),
             major: Some("example/major-image"),
-            extras: vec![Extra {
-                package: "example/pinned-image",
-                kind: HeldWrite::Pin,
-            }],
+            extras: vec![
+                Extra {
+                    package: "example/pinned-image",
+                    kind: HeldWrite::Pin,
+                },
+                Extra {
+                    package: "example/rebuilt-image",
+                    kind: HeldWrite::Revision,
+                },
+            ],
             sha_updates: false,
             _servers: Vec::new(),
             _temp_dirs: Vec::new(),

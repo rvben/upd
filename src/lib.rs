@@ -11,6 +11,7 @@ pub mod cooldown;
 pub mod fix;
 pub mod gitlab;
 pub mod http;
+pub mod image_reference;
 pub mod interactive;
 pub mod jsonc;
 pub mod lockfile;

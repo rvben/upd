@@ -11,12 +11,12 @@ use super::{
 use crate::align::compare_versions;
 use crate::annotation::{
     AnnotationSource, ParseOutcome, UNSUPPORTED_SOURCE_PREFIX, distinct_values,
-    is_prerelease_token, is_version_token, reapply_v_prefix, rewrite_spans, version_spans,
+    is_prerelease_token, is_version_token, reapply_v_prefix, rewrite_spans,
 };
 use crate::cache::CachedRegistry;
 use crate::registry::{
-    CratesIoRegistry, GitHubReleasesRegistry, GoProxyRegistry, MultiPyPiRegistry, NpmRegistry,
-    NuGetRegistry, Registry, RegistryRequestError, RubyGemsRegistry,
+    CratesIoRegistry, DockerRegistry, GitHubReleasesRegistry, GoProxyRegistry, MultiPyPiRegistry,
+    NpmRegistry, NuGetRegistry, Registry, RegistryRequestError, RubyGemsRegistry,
 };
 use crate::updater::{GoModUpdater, Lang};
 use crate::version::match_version_precision;
@@ -32,19 +32,20 @@ use std::sync::Arc;
 /// One registry per annotation source.
 ///
 /// Empty for a parse-only instance. Never partially filled: `resolving`
-/// populates all seven or the constructor does not exist.
+/// populates all eight or the constructor does not exist.
 pub struct RegistrySet {
     entries: HashMap<AnnotationSource, Arc<dyn Registry>>,
 }
 
 impl RegistrySet {
-    /// All seven v1 sources, from the `CachedRegistry`-wrapped registries the
+    /// All eight sources, from the `CachedRegistry`-wrapped registries the
     /// binary already builds.
     ///
     /// Concretely typed rather than taking `Arc<dyn Registry>` values: passing a
     /// freshly built or uncached registry is then a compile error instead of a
     /// silent misconfiguration that costs a request per lookup, and the PyPI
     /// parameter cannot be satisfied by a single-index `PyPiRegistry`.
+    #[allow(clippy::too_many_arguments)]
     pub fn resolving(
         pypi: &Arc<CachedRegistry<MultiPyPiRegistry>>,
         npm: &Arc<CachedRegistry<NpmRegistry>>,
@@ -53,6 +54,7 @@ impl RegistrySet {
         rubygems: &Arc<CachedRegistry<RubyGemsRegistry>>,
         nuget: &Arc<CachedRegistry<NuGetRegistry>>,
         github_releases: &Arc<CachedRegistry<GitHubReleasesRegistry>>,
+        docker: &Arc<CachedRegistry<DockerRegistry>>,
     ) -> Self {
         let entries: HashMap<AnnotationSource, Arc<dyn Registry>> = HashMap::from([
             (
@@ -79,6 +81,10 @@ impl RegistrySet {
             (
                 AnnotationSource::GitHubReleases,
                 Arc::clone(github_releases) as Arc<dyn Registry>,
+            ),
+            (
+                AnnotationSource::Docker,
+                Arc::clone(docker) as Arc<dyn Registry>,
             ),
         ]);
         Self { entries }
@@ -262,7 +268,7 @@ fn scan_annotated_with_diagnostics(
             ParseOutcome::Found(annotation) => annotation,
         };
 
-        let spans = version_spans(raw, annotation.comment_start);
+        let spans = annotation.version_spans(raw);
         let distinct = distinct_values(raw, &spans);
         match distinct.len() {
             0 => {
@@ -453,8 +459,11 @@ impl Updater for AnnotatedUpdater {
             .lines
             .into_iter()
             .map(|line| {
-                let is_bumpable = !(line.source == AnnotationSource::Go
-                    && GoModUpdater::is_pseudo_version(&line.version));
+                let is_bumpable = match line.source {
+                    AnnotationSource::Go => !GoModUpdater::is_pseudo_version(&line.version),
+                    AnnotationSource::Docker => super::docker::is_alignable(&line.version),
+                    _ => true,
+                };
                 // An annotated pin is a single value, never a range.
                 ParsedDependency::new(line.package, line.version, Some(line.line_idx + 1))
                     .with_bumpable(is_bumpable)
@@ -473,6 +482,64 @@ impl Updater for AnnotatedUpdater {
 }
 
 impl AnnotatedUpdater {
+    /// Resolve one annotated image version. Returns what to write, if anything.
+    async fn resolve_image(
+        &self,
+        line: &AnnotatedLine,
+        has_checksums: bool,
+        options: &UpdateOptions,
+        result: &mut UpdateResult,
+    ) -> Option<String> {
+        let line_number = Some(line.line_idx + 1);
+        if has_checksums {
+            result.skipped.push(super::SkippedUpdate {
+                package: line.package.clone(),
+                current: line.version.clone(),
+                status: super::SkipStatus::Blocked,
+                reason: "checksum-unavailable",
+                message: format!(
+                    "line {}: a container image publishes no release assets to verify a checksum against",
+                    line.line_idx + 1
+                ),
+                line_number,
+            });
+            return None;
+        }
+        let registry = match self.registries.for_source(line.source) {
+            Ok(registry) => registry,
+            Err(error) => {
+                result.errors.push(format!("{}: {error}", line.package));
+                return None;
+            }
+        };
+        let (updated, capped) = (result.updated.len(), result.capped.len());
+        let target = super::docker::resolve_image(
+            &line.package,
+            &line.version,
+            line_number,
+            registry,
+            options,
+            result,
+        )
+        .await;
+        // The file's own language says nothing about this line's.
+        if result.updated.len() > updated {
+            result.update_context.insert(
+                updated,
+                super::UpdateContext {
+                    lang: Lang::Docker,
+                    section: None,
+                    previous_spec: None,
+                    new_spec: None,
+                },
+            );
+        }
+        for entry in &mut result.capped[capped..] {
+            entry.lang = Some(Lang::Docker);
+        }
+        target
+    }
+
     /// Resolve every checksum before recording or changing the version.
     #[allow(clippy::too_many_arguments)]
     async fn resolve_checksums(
@@ -586,6 +653,7 @@ impl AnnotatedUpdater {
         let lines: Vec<&str> = content.lines().collect();
         let mut fetch: Vec<&AnnotatedLine> = Vec::new();
         let mut version_map: HashMap<usize, PendingVersion> = HashMap::new();
+        let mut images: HashSet<usize> = HashSet::new();
 
         for line in &scan.lines {
             let line_num = line.line_idx + 1;
@@ -636,6 +704,13 @@ impl AnnotatedUpdater {
                 continue;
             }
 
+            // An image version is not a package version: its channel, its
+            // digest and its pins have rules of their own.
+            if line.source == AnnotationSource::Docker {
+                images.insert(line.line_idx);
+                continue;
+            }
+
             // A pin bypasses version discovery. Linked checksums still need
             // metadata from the release the configured pin selects.
             if let Some(pinned) = options.get_pinned_version(&line.package) {
@@ -677,6 +752,17 @@ impl AnnotatedUpdater {
         let mut modified = false;
 
         for line in &scan.lines {
+            if images.contains(&line.line_idx) {
+                if let Some(target) = self
+                    .resolve_image(line, groups.linked(line.line_idx), &options, &mut result)
+                    .await
+                {
+                    new_lines[line.line_idx] =
+                        rewrite_spans(lines[line.line_idx], &line.spans, &target);
+                    modified = true;
+                }
+                continue;
+            }
             let Some(pending) = version_map.remove(&line.line_idx) else {
                 continue;
             };
@@ -1012,6 +1098,11 @@ mod tests {
             Arc::clone(&cache),
             false,
         ));
+        let docker = Arc::new(CachedRegistry::new(
+            DockerRegistry::new(),
+            Arc::clone(&cache),
+            false,
+        ));
         RegistrySet::resolving(
             &pypi,
             &npm,
@@ -1020,18 +1111,9 @@ mod tests {
             &rubygems,
             &nuget,
             &github_releases,
+            &docker,
         )
     }
-
-    const ALL_SOURCES: [AnnotationSource; 7] = [
-        AnnotationSource::PyPi,
-        AnnotationSource::Npm,
-        AnnotationSource::Crates,
-        AnnotationSource::Go,
-        AnnotationSource::RubyGems,
-        AnnotationSource::NuGet,
-        AnnotationSource::GitHubReleases,
-    ];
 
     /// The two vocabularies must agree, or a `[cooldown.ecosystem]` override
     /// silently applies to nothing. This is the reason `registry_name()` exists
@@ -1039,7 +1121,7 @@ mod tests {
     #[test]
     fn registry_name_matches_the_resolved_registrys_own_name() {
         let set = real_resolving_set();
-        for source in ALL_SOURCES {
+        for source in AnnotationSource::ALL {
             let registry = set
                 .for_source(source)
                 .unwrap_or_else(|e| panic!("{source:?} must resolve: {e}"));
@@ -1097,6 +1179,11 @@ mod tests {
                 Arc::clone(&cache),
                 false,
             )),
+            &Arc::new(CachedRegistry::new(
+                DockerRegistry::new(),
+                Arc::clone(&cache),
+                false,
+            )),
         );
         assert_eq!(
             set.for_source(AnnotationSource::PyPi).unwrap().name(),
@@ -1110,7 +1197,7 @@ mod tests {
         // `Debug`, and `&dyn Registry` does not (`Registry` is `Send + Sync`
         // only). A manual match asserts the identical thing.
         let set = RegistrySet::parse_only();
-        for source in ALL_SOURCES {
+        for source in AnnotationSource::ALL {
             let err = match set.for_source(source) {
                 Err(e) => e.to_string(),
                 Ok(_) => panic!("a parse-only set has no registries"),
@@ -1123,9 +1210,9 @@ mod tests {
     }
 
     #[test]
-    fn a_resolving_set_holds_exactly_the_seven_v1_sources() {
+    fn a_resolving_set_holds_exactly_the_annotation_sources() {
         let set = real_resolving_set();
-        assert_eq!(set.entries.len(), 7);
+        assert_eq!(set.entries.len(), AnnotationSource::ALL.len());
     }
 
     use std::io::Write;
