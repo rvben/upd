@@ -249,31 +249,30 @@ impl DockerUpdater {
         dependencies: &[DockerDependency],
         replacements: &[(usize, String)],
     ) -> String {
-        let replacement_map: std::collections::HashMap<usize, &str> = replacements
-            .iter()
-            .map(|(idx, value)| (*idx, value.as_str()))
+        let line_starts: Vec<usize> = content
+            .split_inclusive('\n')
+            .scan(0, |next, line| {
+                let start = *next;
+                *next += line.len();
+                Some(start)
+            })
             .collect();
-        let newline = if content.contains("\r\n") {
-            "\r\n"
-        } else {
-            "\n"
-        };
-        let had_trailing_newline = content.ends_with(newline);
-        let body = if had_trailing_newline {
-            &content[..content.len() - newline.len()]
-        } else {
-            content
-        };
-        let mut lines: Vec<String> = body.split(newline).map(str::to_string).collect();
-        for (dependency_idx, replacement) in replacement_map {
-            let dependency = &dependencies[dependency_idx];
-            if let Some(line) = lines.get_mut(dependency.line_idx) {
-                line.replace_range(dependency.tag_range.clone(), replacement);
-            }
-        }
-        let mut output = lines.join(newline);
-        if had_trailing_newline {
-            output.push_str(newline);
+        let mut edits: Vec<(Range<usize>, &str)> = replacements
+            .iter()
+            .map(|(idx, value)| {
+                let dependency = &dependencies[*idx];
+                let start = line_starts[dependency.line_idx];
+                (
+                    start + dependency.tag_range.start..start + dependency.tag_range.end,
+                    value.as_str(),
+                )
+            })
+            .collect();
+        // From the end, so that an edit never moves one still to be made.
+        edits.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
+        let mut output = content.to_string();
+        for (span, value) in edits {
+            output.replace_range(span, value);
         }
         output
     }
@@ -958,5 +957,24 @@ mod tests {
             )
             .unwrap();
         assert_eq!(updated, "FROM alpine:3.23\r\nRUN true\r\n");
+    }
+
+    #[test]
+    fn mixed_line_endings_do_not_move_an_edit() {
+        let content = "FROM alpine:3.22\r\nFROM alpine:3.22\nFROM alpine:3.22\r\nFROM alpine:3.22";
+        let updated = DockerUpdater::new()
+            .apply_approved_update(
+                content,
+                FileType::Dockerfile,
+                "alpine",
+                "3.22",
+                "3.23",
+                Some(3),
+            )
+            .unwrap();
+        assert_eq!(
+            updated,
+            "FROM alpine:3.22\r\nFROM alpine:3.22\nFROM alpine:3.23\r\nFROM alpine:3.22"
+        );
     }
 }
