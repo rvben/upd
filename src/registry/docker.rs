@@ -98,6 +98,15 @@ pub struct DockerRegistry {
     credentials: Credentials,
 }
 
+/// Whether a tag belongs to a channel of prereleases.
+pub(crate) fn is_prerelease_tag(tag: &str) -> bool {
+    TagPattern::parse(tag).is_some_and(|parsed| {
+        ["-rc", "-beta", "-alpha"]
+            .iter()
+            .any(|marker| parsed.suffix.starts_with(marker))
+    })
+}
+
 impl DockerRegistry {
     pub fn new() -> Self {
         Self::with_endpoints("https://hub.docker.com".to_string(), None)
@@ -234,11 +243,7 @@ impl DockerRegistry {
                 .await
                 .with_context(|| format!("Failed to parse Docker Hub tags for '{repository}'"))?;
             tags.extend(page.results.into_iter().map(|tag| VersionMeta {
-                prerelease: TagPattern::parse(&tag.name).is_some_and(|parsed| {
-                    parsed.suffix.starts_with("-rc")
-                        || parsed.suffix.starts_with("-beta")
-                        || parsed.suffix.starts_with("-alpha")
-                }),
+                prerelease: is_prerelease_tag(&tag.name),
                 version: tag.name,
                 published_at: tag.last_updated,
                 yanked: false,
@@ -545,11 +550,7 @@ impl DockerRegistry {
                 )
             })?;
             tags.extend(page.tags.into_iter().map(|tag| VersionMeta {
-                prerelease: TagPattern::parse(&tag).is_some_and(|parsed| {
-                    parsed.suffix.starts_with("-rc")
-                        || parsed.suffix.starts_with("-beta")
-                        || parsed.suffix.starts_with("-alpha")
-                }),
+                prerelease: is_prerelease_tag(&tag),
                 version: tag,
                 published_at: None,
                 yanked: false,

@@ -19,6 +19,7 @@ pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
 
 /// Compare two version strings segment-by-segment, parsing each segment as `u64`
 /// when possible and falling back to lexicographic string compare per segment.
+/// Segments that both start with a number (`9jdk`, `10jdk`) compare by it first.
 pub(crate) fn compare_loose(a: &str, b: &str) -> std::cmp::Ordering {
     let mut a_parts = a.split(['.', '-']);
     let mut b_parts = b.split(['.', '-']);
@@ -30,7 +31,10 @@ pub(crate) fn compare_loose(a: &str, b: &str) -> std::cmp::Ordering {
             (Some(x), Some(y)) => {
                 let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
                     (Ok(nx), Ok(ny)) => nx.cmp(&ny),
-                    _ => x.cmp(y),
+                    _ => match (leading_number(x), leading_number(y)) {
+                        (Some(nx), Some(ny)) => nx.cmp(&ny).then_with(|| x.cmp(y)),
+                        _ => x.cmp(y),
+                    },
                 };
                 if ord != std::cmp::Ordering::Equal {
                     return ord;
@@ -40,10 +44,23 @@ pub(crate) fn compare_loose(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
+fn leading_number(segment: &str) -> Option<u64> {
+    let digits = segment.bytes().take_while(u8::is_ascii_digit).count();
+    segment[..digits].parse().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cmp::Ordering;
+
+    #[test]
+    fn a_segment_with_a_suffix_orders_by_its_number() {
+        assert_eq!(compare_versions("10jdk", "9jdk"), Ordering::Greater);
+        assert_eq!(compare_versions("1.9rc1", "1.10rc1"), Ordering::Less);
+        assert_eq!(compare_versions("1.9a", "1.9b"), Ordering::Less);
+        assert_eq!(compare_versions("beta", "9jdk"), Ordering::Greater);
+    }
 
     #[test]
     fn test_compare_versions_semver_ordering() {

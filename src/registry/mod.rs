@@ -1,5 +1,5 @@
 mod crates_io;
-mod docker;
+pub(crate) mod docker;
 mod docker_credentials;
 mod github_releases;
 mod go_proxy;

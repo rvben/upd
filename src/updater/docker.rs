@@ -4,6 +4,7 @@ use super::{
     write_file_atomic,
 };
 use crate::annotation::{ParseOutcome, is_version_token, parse_line};
+use crate::registry::docker::is_prerelease_tag;
 use crate::registry::{DockerRegistry, Registry};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
@@ -732,13 +733,14 @@ impl Updater for DockerUpdater {
                 continue;
             }
 
+            // The lookup key already limits the candidates to the tag's own channel.
             let (outcome, note) = apply_cooldown(
                 registry,
                 &lookup,
                 &dependency.tag,
                 &latest,
-                Some(&dependency.tag),
-                false,
+                None,
+                is_prerelease_tag(&dependency.tag),
                 &options,
             )
             .await;
@@ -998,5 +1000,54 @@ mod tests {
         let found: Vec<_> = dependencies.iter().map(|d| d.image.as_str()).collect();
         assert_eq!(found, ["nginx", "mariadb"]);
         assert!(warnings.is_empty());
+    }
+
+    /// The tag written for `acme/app:current` when `candidates`, oldest first
+    /// and each with its age in days, wait out a cooldown of a week.
+    async fn moved_under_a_weeks_cooldown(current: &str, candidates: &[(&str, i64)]) -> String {
+        let now = chrono::Utc::now();
+        let key = DockerRegistry::lookup_key("acme/app", current);
+        let mut registry =
+            MockRegistry::new("docker").with_version(&key, candidates.last().unwrap().0);
+        for (tag, days) in candidates {
+            registry = registry.with_version_meta(
+                &key,
+                tag,
+                Some(now - chrono::Duration::days(*days)),
+                false,
+                tag.contains("-rc"),
+            );
+        }
+        let mut options = UpdateOptions::new(false, false);
+        options.cooldown_policy = Some(
+            crate::cooldown::CooldownPolicy {
+                default: chrono::Duration::days(7),
+                ..Default::default()
+            }
+            .into(),
+        );
+        options.cooldown_now = Some(now);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Dockerfile");
+        std::fs::write(&path, format!("FROM acme/app:{current}\n")).unwrap();
+        DockerUpdater::new()
+            .update(&path, &registry, options)
+            .await
+            .unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        written.trim().rsplit(':').next().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn a_cooldown_keeps_the_whole_channel_in_reach() {
+        let mut written = Vec::new();
+        for (current, candidates) in [
+            ("1.2.3", vec![("1.3.0", 30), ("2.0.0", 30)]),
+            ("1.2-rc", vec![("1.3-rc", 30)]),
+            ("9jdk", vec![("10jdk", 30), ("11jdk", 1)]),
+        ] {
+            written.push(moved_under_a_weeks_cooldown(current, &candidates).await);
+        }
+        assert_eq!(written, ["2.0.0", "1.3-rc", "10jdk"]);
     }
 }
