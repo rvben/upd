@@ -1802,9 +1802,15 @@ LOCK
     fi
     ;;
 esac
+unchecked="" errors=0 status=0
+if [ "$scenario" = rate-limited ]; then
+  unchecked='{"file":"pyproject.toml","package":"acme/tool","kind":"rate_limit","message":"acme/tool: GitHub rate limit reached while fetching Repository '"'"'acme/tool'"'"' (HTTP 403). Set GITHUB_TOKEN to raise the limit."}'
+  errors=1 status=2
+fi
 cat <<JSON
-{"command":"update","mode":"applied","files":[{"path":"$file","file_type":"test","lang":"test","updates":[{"package":"example","current":"1.0.0","latest":"$version","bump":"$bump"}],"pinned":[],"ignored":[],"errors":[],"warnings":[]}],"summary":{"files_scanned":1,"files_with_changes":1,"updates_total":1,"updates_major":$majors,"updates_minor":$minors,"updates_patch":0,"pinned":0,"ignored":0,"errors":0,"warnings":0}}
+{"command":"update","mode":"applied","files":[{"path":"$file","file_type":"test","lang":"test","updates":[{"package":"example","current":"1.0.0","latest":"$version","bump":"$bump"}],"pinned":[],"ignored":[],"errors":[$unchecked],"warnings":[]}],"summary":{"files_scanned":1,"files_with_changes":1,"updates_total":1,"updates_major":$majors,"updates_minor":$minors,"updates_patch":0,"pinned":0,"ignored":0,"errors":$errors,"warnings":0}}
 JSON
+exit "$status"
 "##;
 
 /// The first `program` on the test's own `PATH`.
@@ -2160,6 +2166,54 @@ async fn a_failed_prepare_names_every_error_the_updater_reported() {
         error_message(&stderr),
         "the updater failed (exit status: 2): Dockerfile: registry: \
          registry.example.test/base: HTTP 403 Forbidden (and 1 more, listed above)"
+    );
+}
+
+#[tokio::test]
+async fn a_rate_limited_lookup_leaves_one_dependency_unchecked_and_publishes_the_rest() {
+    let (mut org, toolbox) = Org::locking().await;
+    uv_project(&mut org, 104, "acme/limited", LOCK_OPTED_IN, "rate-limited");
+    org.serve().await;
+
+    let (code, report, stderr) = org.prepare(104, "ordinary");
+    assert_eq!(code, 0, "{report:#}\n{stderr}");
+    assert_eq!(report["step"], "locking", "{report:#}");
+    assert!(
+        stderr.contains(
+            "upd warning: acme/tool in pyproject.toml was not checked: acme/tool: GitHub rate \
+             limit reached while fetching Repository 'acme/tool' (HTTP 403). Set GITHUB_TOKEN \
+             to raise the limit."
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("1 dependency was left unchecked by a registry rate limit"),
+        "{stderr}"
+    );
+
+    let (code, report, stderr) =
+        org.lock_worker(104, "ordinary", &[&toolbox.lock_tools, &toolbox.base]);
+    assert_eq!(code, 0, "{report:#}\n{stderr}");
+    assert_eq!(report["step"], "locked", "{report:#}");
+
+    let (code, report, stderr) = org.publish(104, "ordinary");
+    assert_eq!(code, 0, "{report:#}\n{stderr}");
+    assert_eq!(report["result"]["outcome"], "published", "{report:#}");
+    assert!(
+        org.file_on(104, BRANCH, "pyproject.toml")
+            .unwrap()
+            .contains("example==1.1.0")
+    );
+    let merge_request = org.created_merge_request(104).await.expect("merge request");
+    let description = merge_request["description"].as_str().unwrap();
+    let attention = description
+        .split_once("### Needs attention")
+        .unwrap_or_else(|| panic!("no Needs attention section: {description}"))
+        .1;
+    assert!(attention.contains("acme/tool"), "{description}");
+    assert!(
+        attention.contains("not checked: acme/tool: GitHub rate limit reached"),
+        "{description}"
     );
 }
 

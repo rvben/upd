@@ -199,6 +199,23 @@ rendering. The complete update report, presentation JSON, and rendered merge
 request description are retained under the `.upd-ci` pipeline artifact even when
 the description reaches its display budget.
 
+## Rate-limited lookups
+
+A registry that rate limits a lookup has said nothing about that dependency.
+When the only errors an update reports are rate-limited lookups, the run keeps
+the rest of the update: each unchecked dependency stays as it was found, is
+printed to the job log as an `upd warning:` line and is listed under "Needs
+attention" with the registry's message. Any other error still fails the run,
+and so does a rate limit in a security audit, since a fix that was not checked
+cannot be reported as applied.
+
+GitHub allows 60 anonymous API requests an hour for each address, which a
+shared runner spends quickly on GitHub Actions, pre-commit hooks and release
+lookups. Set `GITHUB_TOKEN` (or `GH_TOKEN`) in the job's variables to raise the
+limit; a read-only token without scopes is enough for public repositories. A
+repository that refuses the request while quota remains is reported as access
+denied, which is an error.
+
 ## Security fixes
 
 Before the update, each run applies `upd audit --fix-audit`: every dependency
@@ -739,6 +756,12 @@ then the record.
 When `publish` refuses a manifest because it differs from the planned edit, the
 error quotes the differing lines, the planned ones marked `-` and the lock
 job's marked `+`.
+
+In lock mode the `prepare` job and the lock job each run the update. When a
+registry rate limits a lookup in only one of them, the two manifests differ and
+`publish` refuses the lane this way; the dependency in the quoted lines is the
+one left unchecked. Set `GITHUB_TOKEN` for both jobs, or rerun the pipeline once
+the limit has reset.
 
 A lock job that cannot lock a release published only as a source distribution
 says so and names the setting: `lock_build = true` in the project's

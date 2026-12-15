@@ -1211,6 +1211,51 @@ pub fn report_is_error_free(report: &Value) -> Shaped<bool> {
     Ok(errors.as_f64() == Some(0.0))
 }
 
+/// The error kind of a lookup a registry throttled.
+const RATE_LIMIT: &str = "rate_limit";
+
+/// The dependencies a registry's rate limit left unchecked, when those are
+/// the only errors the update reports; `None` when it reports none, or any
+/// other. A throttled lookup says nothing about its dependency, which stays
+/// as it was found, while every other error leaves the rest of the report in
+/// doubt.
+pub fn rate_limited_only(report: &Value) -> Shaped<Option<Vec<BlockedRow>>> {
+    let mut rows = Vec::new();
+    let mut listed = 0usize;
+    for file in each_optional(field(report, "files")?) {
+        let path = clean_or(field(file, "path")?, UNKNOWN_FILE, 160);
+        for error in each_or_empty(field(file, "errors")?)? {
+            listed += 1;
+            if field(error, "kind")?.as_str() != Some(RATE_LIMIT) {
+                return Ok(None);
+            }
+            rows.push(BlockedRow {
+                package: clean_or(field(error, "package")?, UNKNOWN_DEPENDENCY, 160),
+                current: UNKNOWN.to_string(),
+                reason: format!(
+                    "not checked: {}",
+                    clean_or(
+                        field(error, "message")?,
+                        "the registry rate limited the lookup",
+                        220
+                    )
+                ),
+                path: path.clone(),
+            });
+        }
+    }
+    // The summary counts every error of the run, so a count the files do not
+    // account for is an error of another kind.
+    let counted = field(field(report, "summary")?, "errors")?.as_f64();
+    if rows.is_empty() || counted != Some(listed as f64) {
+        return Ok(None);
+    }
+    unique_by(&mut rows, |row| {
+        (row.package.clone(), row.reason.clone(), row.path.clone())
+    });
+    Ok(Some(rows))
+}
+
 fn update_rows(report: &Value) -> Shaped<Vec<UpdateRow>> {
     let mut rows = Vec::new();
     for file in each_optional(field(report, "files")?) {
@@ -1415,6 +1460,7 @@ fn blocked_rows(report: &Value) -> Shaped<Vec<BlockedRow>> {
             });
         }
     }
+    rows.extend(rate_limited_only(report)?.unwrap_or_default());
     unique_by(&mut rows, |row| {
         (
             row.package.clone(),
@@ -1748,6 +1794,70 @@ mod tests {
                 json!({"a": 1}),
             ]
         );
+    }
+
+    /// An update report whose one file lists `errors`, counted as `counted`.
+    fn report_with_errors(errors: Value, counted: u64) -> Value {
+        json!({
+            "files": [{"path": "Dockerfile", "errors": errors}],
+            "summary": {"errors": counted},
+        })
+    }
+
+    fn throttled(package: &str) -> Value {
+        json!({
+            "file": "Dockerfile",
+            "package": package,
+            "kind": "rate_limit",
+            "message": format!("{package}: GitHub rate limit reached"),
+        })
+    }
+
+    #[test]
+    fn a_report_of_only_rate_limited_lookups_names_each_unchecked_dependency() {
+        let report = report_with_errors(json!([throttled("acme/tool"), throttled("acme/lib")]), 2);
+        let rows = rate_limited_only(&report).unwrap().expect("tolerated");
+        let listed: Vec<_> = rows
+            .iter()
+            .map(|row| (row.package.as_str(), row.reason.as_str(), row.path.as_str()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (
+                    "acme/lib",
+                    "not checked: acme/lib: GitHub rate limit reached",
+                    "Dockerfile"
+                ),
+                (
+                    "acme/tool",
+                    "not checked: acme/tool: GitHub rate limit reached",
+                    "Dockerfile"
+                ),
+            ]
+        );
+        let blocked = blocked_rows(&report).unwrap();
+        assert_eq!(blocked.len(), 2, "the unchecked rows need attention");
+    }
+
+    #[test]
+    fn an_error_of_another_kind_beside_a_rate_limit_is_not_tolerated() {
+        let other = json!({"file": "Dockerfile", "kind": "registry", "message": "HTTP 403"});
+        let report = report_with_errors(json!([throttled("acme/tool"), other]), 2);
+        assert!(rate_limited_only(&report).unwrap().is_none());
+        assert!(blocked_rows(&report).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_error_the_files_do_not_list_is_not_tolerated() {
+        let report = report_with_errors(json!([throttled("acme/tool")]), 2);
+        assert!(rate_limited_only(&report).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_report_without_errors_has_no_unchecked_dependencies() {
+        let report = report_with_errors(json!([]), 0);
+        assert!(rate_limited_only(&report).unwrap().is_none());
     }
 
     #[test]

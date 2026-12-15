@@ -1242,9 +1242,28 @@ fn check_fixes(report: &Value, lock: bool, log: &Log) -> Result<Security, Error>
     Ok(security)
 }
 
-/// Refuses an update report that reports errors.
+/// Refuses an update report that reports errors, except lookups a registry
+/// rate limited: those dependencies stay as they were found and are named,
+/// and the rest of the update stands.
 fn check_update(report: &Value, log: &Log) -> Result<(), Error> {
     log.line(present::summary_line(report)?);
+    if let Some(unchecked) = present::rate_limited_only(report)? {
+        for row in &unchecked {
+            log.line(format_args!(
+                "upd warning: {} in {} was {}",
+                row.package, row.path, row.reason
+            ));
+        }
+        log.line(format_args!(
+            "{} left unchecked by a registry rate limit; the rest of the update is kept",
+            if unchecked.len() == 1 {
+                "1 dependency was".to_string()
+            } else {
+                format!("{} dependencies were", unchecked.len())
+            }
+        ));
+        return Ok(());
+    }
     if !present::report_is_error_free(report)? {
         log_report_errors(report, log);
         return Err(Error::Refused(
@@ -1609,6 +1628,7 @@ async fn run_updater(settings: &Settings, log: &Log) -> Result<Value, Error> {
         Invocation {
             artifact: "upd-report.json",
             accepted: &[0],
+            rate_limits_tolerated: true,
             failed: "the updater failed",
         },
     )
@@ -1661,6 +1681,7 @@ async fn run_security_fixes(settings: &Settings, log: &Log) -> Result<Value, Err
         Invocation {
             artifact: "upd-security-report.json",
             accepted: &[0, 6],
+            rate_limits_tolerated: false,
             failed: "the updater failed while applying security fixes",
         },
     )
@@ -1694,6 +1715,7 @@ async fn run_security_recheck(settings: &Settings, log: &Log) -> Result<Value, E
         Invocation {
             artifact: "upd-security-recheck.json",
             accepted: &[0, 6],
+            rate_limits_tolerated: false,
             failed: "the updater failed while auditing the updated tree",
         },
     )
@@ -1712,6 +1734,9 @@ struct Invocation<'a> {
     artifact: &'a str,
     /// Exit codes that still leave a report to act on.
     accepted: &'a [i32],
+    /// Whether exit 2 also leaves one when every error it reports is a lookup
+    /// a registry rate limited.
+    rate_limits_tolerated: bool,
     /// The failure message, before the exit status.
     failed: &'a str,
 }
@@ -1755,10 +1780,15 @@ async fn invoke_updater(
         invocation.artifact,
         &String::from_utf8_lossy(&output.stdout),
     )?;
-    let accepted = output
-        .status
-        .code()
-        .is_some_and(|code| invocation.accepted.contains(&code));
+    let accepted = output.status.code().is_some_and(|code| {
+        invocation.accepted.contains(&code)
+            || (code == 2
+                && invocation.rate_limits_tolerated
+                && serde_json::from_slice::<Value>(&output.stdout)
+                    .ok()
+                    .and_then(|report| present::rate_limited_only(&report).ok().flatten())
+                    .is_some())
+    });
     if !accepted {
         // A failed command still prints its report, and the report is the
         // only place that says which file failed and why.
