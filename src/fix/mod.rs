@@ -790,6 +790,28 @@ fn compare_versions(a: &str, b: &str) -> Ordering {
     crate::version::compare::compare_versions(a, b)
 }
 
+/// Orders the merged targets by file, mechanism, package and line; merging
+/// yields them in no order of its own. Targets are written in this order,
+/// and a floor is appended to its file in the order it is applied, so two
+/// runs over the same findings must agree on it to write the same bytes:
+/// organization lock mode publishes a lock job's manifest edit only when it
+/// equals the one the prepare job planned. Cargo targets are not merged and
+/// keep the order of their findings.
+fn sort_targets(targets: &mut [FixTarget]) {
+    targets.sort_by(|a, b| {
+        a.path
+            .cmp(&b.path)
+            .then_with(|| a.kind.method().cmp(b.kind.method()))
+            .then_with(|| a.package.to_lowercase().cmp(&b.package.to_lowercase()))
+            .then_with(|| a.package.cmp(&b.package))
+            .then_with(|| a.line_number.cmp(&b.line_number))
+            .then_with(|| a.dependency_key.cmp(&b.dependency_key))
+            .then_with(|| a.from_version.cmp(&b.from_version))
+            .then_with(|| a.to_version.cmp(&b.to_version))
+            .then_with(|| a.lockfile.cmp(&b.lockfile))
+    });
+}
+
 /// The fix a vulnerable pair's advisories name together.
 enum FixBound<'a> {
     /// The pair carries no advisory.
@@ -1350,6 +1372,7 @@ fn route_targets(
 
     let mut targets = merge_manifest_edits(manifest_edit_pool);
     targets.extend(merge_floor_group(sink.floor_targets));
+    sort_targets(&mut targets);
     targets.extend(sink.cargo_targets);
 
     FixRouting {
@@ -2031,6 +2054,43 @@ mod tests {
         assert_eq!(t.kind, FixKind::UvConstraint);
         assert_eq!(t.to_version, "1.3.0");
         assert_eq!(t.from_version, "1.1.0");
+    }
+
+    #[test]
+    fn floors_for_one_file_are_routed_in_package_order() {
+        let names = [
+            "pkg-h", "pkg-c", "pkg-a", "pkg-f", "pkg-d", "pkg-b", "pkg-g", "pkg-e",
+        ];
+        let audit = audit_of(
+            names
+                .iter()
+                .map(|name| {
+                    vulnerable(
+                        pkg(name, "1.0.0", Ecosystem::PyPI),
+                        vec![vuln("GHSA-1", Some("1.2.0"))],
+                    )
+                })
+                .collect(),
+        );
+        let prov = prov_index(
+            names
+                .iter()
+                .map(|name| {
+                    (
+                        (*name, "1.0.0", "PyPI"),
+                        vec![lock_only_prov("proj/uv.lock", LockKind::Uv)],
+                    )
+                })
+                .collect(),
+            vec![],
+        );
+
+        let routing = route_fix_targets(&audit, &prov, &HashMap::new(), &FixReleases::new());
+
+        let routed: Vec<&str> = routing.targets.iter().map(|t| t.package.as_str()).collect();
+        let mut sorted = names.to_vec();
+        sorted.sort_unstable();
+        assert_eq!(routed, sorted);
     }
 
     #[test]
