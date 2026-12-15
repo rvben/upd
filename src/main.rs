@@ -5578,11 +5578,7 @@ async fn run_audit(cli: &Cli) -> Result<()> {
             //   refuses the file). Other fixes in the run still applied, so
             //   this is not an error
             // - every vulnerability resolved (or no_fail) → 0
-            let fix_errors: Vec<String> = outcomes
-                .iter()
-                .filter(|o| matches!(o.status, FixStatus::Failed | FixStatus::RolledBack))
-                .filter_map(|o| o.error.clone())
-                .collect();
+            let fix_errors = fix_failure_messages(&outcomes);
             let has_planned = outcomes.iter().any(|o| o.status == FixStatus::Planned);
             let has_unresolved = !routing.unfixable.is_empty()
                 || outcomes.iter().any(|o| {

@@ -322,6 +322,86 @@ async fn relock_failure_rolls_back_group_byte_for_byte() {
     assert!(error.contains("--no-lock"), "{error}");
 }
 
+/// One failed relock rolls back every floor in its group. The failure the
+/// run ends with names the lockfile tool's output once, with the packages it
+/// covers, rather than once per floor.
+#[cfg(unix)]
+#[tokio::test]
+async fn relock_failure_shared_by_several_floors_is_reported_once() {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/querybatch"))
+        .respond_with(MultiOsvResponder {
+            answers: vec![
+                ("first", "1.0.0", "GHSA-floors-once-1"),
+                ("second", "1.0.0", "GHSA-floors-once-2"),
+                ("third", "1.0.0", "GHSA-floors-once-3"),
+            ],
+        })
+        .mount(&server)
+        .await;
+    mount_vuln_get(&server, "GHSA-floors-once-1", "first", "PyPI", "1.2.0").await;
+    mount_vuln_get(&server, "GHSA-floors-once-2", "second", "PyPI", "1.2.0").await;
+    mount_vuln_get(&server, "GHSA-floors-once-3", "third", "PyPI", "1.2.0").await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("pyproject.toml"), PYPROJECT_BARE).unwrap();
+    let mut lock = String::from("version = 1\n");
+    for package in ["first", "second", "third"] {
+        lock.push_str(&format!(
+            "\n[[package]]\nname = \"{package}\"\nversion = \"1.0.0\"\nsource = {{ registry = \"https://pypi.org/simple\" }}\n"
+        ));
+    }
+    fs::write(tmp.path().join("uv.lock"), lock).unwrap();
+
+    let bin_dir = tmp.path().join("fakebin");
+    fs::create_dir(&bin_dir).unwrap();
+    write_fake_tool(
+        &bin_dir,
+        "uv",
+        "#!/bin/sh\necho \"error: the resolver gave up\" >&2\nexit 1\n",
+    );
+
+    let (stdout, stderr, code) = run_with_env(
+        &[
+            "audit",
+            "--fix-audit",
+            "--apply",
+            "--no-cache",
+            "--format",
+            "json",
+        ],
+        tmp.path(),
+        &[
+            ("OSV_API_URL", &server.uri()),
+            ("PATH", &path_with(&bin_dir)),
+        ],
+    );
+
+    assert_eq!(code, 2, "stdout: {stdout}\nstderr: {stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let rolled_back = json["fixes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["status"] == "rolled_back")
+        .count();
+    assert_eq!(rolled_back, 3, "{stdout}");
+
+    let error_line = stderr
+        .lines()
+        .find(|line| line.starts_with("{\"error\""))
+        .unwrap_or_else(|| panic!("no error object on stderr: {stderr}"));
+    let error: serde_json::Value = serde_json::from_str(error_line).unwrap();
+    let message = error["error"]["message"].as_str().unwrap();
+    assert_eq!(
+        message.matches("the resolver gave up").count(),
+        1,
+        "{message}"
+    );
+    assert!(message.contains("first, second, third"), "{message}");
+}
+
 /// (c) `--no-lock` writes floors but never invokes a relock. Uses "poison
 /// pill" fake tools (touch a marker and exit 1 if ever invoked) rather than
 /// checking stderr text: if the code has a bug and shells out to a real
