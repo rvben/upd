@@ -9,10 +9,10 @@ spec:
       default: test
     image:
       description: Compatible Linux job image; pin custom images by digest
-      default: "ghcr.io/rvben/upd:v0.18.10@sha256:16a9ae72cd407f06af66e434953049121cfd2563feeb02d132c3ca97f96f1339"
+      default: "ghcr.io/rvben/upd:v0.18.12@sha256:020ce0994476f74fd007cd00f07d38fb3e71170421e6f81474d053e79bae1a2f"
     upd_version:
       description: Exact released upd version
-      default: "v0.18.10"
+      default: "v0.18.12"
       regex: '^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$'
     upd_sha256:
       description: Archive digest; required when overriding upd_version or upd_target
@@ -171,16 +171,16 @@ spec:
         fi
 
         expected_sha="${UPD_SHA256}"
-        if [ -z "$expected_sha" ] && [ "$version" = "v0.18.10" ]; then
+        if [ -z "$expected_sha" ] && [ "$version" = "v0.18.12" ]; then
           case "$target" in
             x86_64-unknown-linux-gnu)
-              expected_sha="4b650e271aafc865a5f30e8ab90a8c8686e8cd642b5263435eed920e43652297"
+              expected_sha="7d1c8ef58ceefbee6b24a7d97c9195895edfdf355cdb16a946bf989478bfd587"
               ;;
             x86_64-unknown-linux-musl)
-              expected_sha="b056479d3b482a908d665bc8dc522ec101ce9998a765615fa430662d4144c052"
+              expected_sha="a40b960eeaea102b7a8d39d5e857b46b800d073d03c8a2d510a9bf009a6da8bc"
               ;;
             aarch64-unknown-linux-gnu)
-              expected_sha="e5536357fae04c42f1fc0bc058f0887bac278e479fdcf69785d9e5ae9599cab7"
+              expected_sha="3ac861d907a8b4396795f7e830ee2350bde5000c721301764999a0f171890c5f"
               ;;
           esac
         fi
