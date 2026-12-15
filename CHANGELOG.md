@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.12](https://github.com/rvben/upd/compare/v0.18.11...v0.18.12) - 2026-12-15
+
+### Added
+
+- **gitlab**: keep the rest of an update when a lookup is rate limited ([0ebf560](https://github.com/rvben/upd/commit/0ebf56065fcf1f3ceec25829006bc62fc611edef))
+
+### Fixed
+
+- **github**: report a spent rate limit as a rate limit ([9eac146](https://github.com/rvben/upd/commit/9eac14643033e4182f90c84d161974e050ca42d9))
+- **gitlab**: explain a failed updater in organization lock jobs ([1a71b5a](https://github.com/rvben/upd/commit/1a71b5a3ebd49bcf1f89212670d3c9d4f2283ac6))
+- **gitlab**: quote the lines that differ from the planned edit ([7100108](https://github.com/rvben/upd/commit/710010854f82db65ea57ce213997de2c579c2e56))
+- **audit**: report a relock failure once in the exit error ([3f42e54](https://github.com/rvben/upd/commit/3f42e540b88ef3fa446fabfba374a446f262d1e9))
+- **audit**: write security fix floors in a stable order ([1230a15](https://github.com/rvben/upd/commit/1230a15ebe95ff2d9463e771dd5519ef8a353dcf))
+
 ## [0.18.11](https://github.com/rvben/upd/compare/v0.18.10...v0.18.11) - 2026-12-14
 
 ### Added
