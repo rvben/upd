@@ -75,9 +75,7 @@ pub(super) async fn check(
         if planned.get(&path) == Some(&entry) {
             continue;
         }
-        if let Err(problem) =
-            check_entry(git, &path, &entry, planned.contains_key(&path), paths).await?
-        {
+        if let Err(problem) = check_entry(git, &path, &entry, planned.get(&path), paths).await? {
             problems.push(format!("{path}: {problem}"));
         }
     }
@@ -96,7 +94,7 @@ async fn check_entry(
     git: &Git,
     path: &str,
     entry: &Entry,
-    planned: bool,
+    planned: Option<&Entry>,
     paths: &[String],
 ) -> Result<Result<(), String>, Error> {
     let change = match entry.status.as_str() {
@@ -118,12 +116,13 @@ async fn check_entry(
     }
     let name = path.rsplit('/').next().unwrap_or(path);
     let Some(kind) = LockfileType::from_filename(name) else {
-        return Ok(Err(if planned {
-            "differs from the planned edit"
-        } else {
-            "is neither a planned edit nor a lockfile"
-        }
-        .to_string()));
+        return Ok(Err(match planned {
+            Some(planned) => format!(
+                "differs from the planned edit{}",
+                differing_lines(git, &planned.new_blob, &entry.new_blob).await?
+            ),
+            None => "is neither a planned edit nor a lockfile".to_string(),
+        }));
     };
     if !in_scope(path, paths) {
         return Ok(Err("is outside the scanned paths".to_string()));
@@ -135,6 +134,62 @@ async fn check_entry(
         return Ok(Err("is not UTF-8 text".to_string()));
     };
     Ok(sources::check(kind, &base, &result))
+}
+
+/// The most differing lines a refusal quotes, and the most characters of
+/// each.
+const QUOTED_LINES: usize = 20;
+const QUOTED_WIDTH: usize = 200;
+
+/// The lines that differ between the `planned` blob and the one the lock job
+/// produced, as an indented list that follows the problem it explains:
+/// `-` marks a planned line and `+` the lock job's. The lock job's lines are
+/// repository-controlled text headed for a job log, so control characters
+/// are dropped and the quote is bounded. Empty when either side is not text
+/// or only the file mode differs.
+async fn differing_lines(git: &Git, planned: &str, result: &str) -> Result<String, Error> {
+    let diff = git
+        .bytes([
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--unified=0",
+            planned,
+            result,
+        ])
+        .await?;
+    let Ok(diff) = String::from_utf8(diff) else {
+        return Ok(String::new());
+    };
+    let lines: Vec<&str> = diff
+        .lines()
+        .skip_while(|line| !line.starts_with("@@"))
+        .filter(|line| line.starts_with(['-', '+']))
+        .collect();
+    if lines.is_empty() {
+        return Ok(String::new());
+    }
+    let mut quoted = String::from(" (- planned, + lock job):");
+    for line in lines.iter().take(QUOTED_LINES) {
+        let text: String = line
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(QUOTED_WIDTH)
+            .collect();
+        quoted.push_str("\n    ");
+        quoted.push_str(&text);
+        if line.chars().count() > QUOTED_WIDTH {
+            quoted.push_str("...");
+        }
+    }
+    if lines.len() > QUOTED_LINES {
+        quoted.push_str(&format!(
+            "\n    ... and {} more differing lines",
+            lines.len() - QUOTED_LINES
+        ));
+    }
+    Ok(quoted)
 }
 
 /// Applies `patch` to `base` in a scratch index and names the tree it
@@ -468,6 +523,48 @@ sdist = { url = "https://files.pythonhosted.org/packages/r/requests-2.32.3.tar.g
             .await;
         assert!(
             message.contains("pyproject.toml: differs from the planned edit"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_manifest_edit_quotes_the_lines_that_differ() {
+        let fixture = Fixture::new().await;
+        let altered = PYPROJECT_PLANNED.replace("2.32.4\"]", "2.32.4\", \"evil==1\"]");
+        let message = fixture
+            .refusal(&[Write("pyproject.toml", altered.as_bytes())])
+            .await;
+        assert!(
+            message.ends_with(
+                "pyproject.toml: differs from the planned edit (- planned, + lock job):\n    \
+                 -dependencies = [\"requests==2.32.4\"]\n    \
+                 +dependencies = [\"requests==2.32.4\", \"evil==1\"]"
+            ),
+            "{message}"
+        );
+        assert!(!message.contains("name = \"demo\""), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_quoted_difference_is_bounded_and_carries_no_control_characters() {
+        let fixture = Fixture::new().await;
+        let mut altered = String::from(PYPROJECT_PLANNED);
+        altered.push_str(&format!("wide = \"{}\"\n", "x".repeat(500)));
+        altered.push_str("escape = \"\u{1b}[31mred\"\n");
+        for line in 0..40 {
+            altered.push_str(&format!("extra{line} = 1\n"));
+        }
+        let message = fixture
+            .refusal(&[Write("pyproject.toml", altered.as_bytes())])
+            .await;
+        assert!(!message.contains('\u{1b}'), "{message:?}");
+        assert!(message.contains("+escape = \"[31mred\""), "{message}");
+        assert!(
+            message.lines().all(|line| line.chars().count() < 260),
+            "{message}"
+        );
+        assert!(
+            message.contains("... and 22 more differing lines"),
             "{message}"
         );
     }
