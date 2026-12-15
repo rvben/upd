@@ -20,7 +20,7 @@ pub const PAUSE_MARKER: &str = "<!-- upd-human-commit-pause -->";
 
 const PAUSE_NOTICE: &str = "\n\n<!-- upd-human-commit-pause -->\n> **Automation paused:** this branch has commits outside the generated upd commit. Preserve them or remove them before automation resumes.\n";
 
-const ARTIFACT_DIR: &str = ".upd-ci";
+pub(super) const ARTIFACT_DIR: &str = ".upd-ci";
 
 /// Job configuration, read from the environment the CI template provides.
 #[derive(Debug, Clone)]
@@ -1233,6 +1233,7 @@ fn check_fixes(report: &Value, lock: bool, log: &Log) -> Result<Security, Error>
         log.line(warning);
     }
     if !present::report_is_error_free(report)? {
+        log_report_errors(report, log);
         return Err(Error::Refused(
             "upd reported errors while applying security fixes; refusing to publish a partial result"
                 .to_string(),
@@ -1245,6 +1246,7 @@ fn check_fixes(report: &Value, lock: bool, log: &Log) -> Result<Security, Error>
 fn check_update(report: &Value, log: &Log) -> Result<(), Error> {
     log.line(present::summary_line(report)?);
     if !present::report_is_error_free(report)? {
+        log_report_errors(report, log);
         return Err(Error::Refused(
             "upd reported errors; refusing to publish a partial result".to_string(),
         ));
@@ -1256,6 +1258,7 @@ fn check_update(report: &Value, log: &Log) -> Result<(), Error> {
 /// reports errors.
 fn check_recheck(security: &mut Security, report: &Value, log: &Log) -> Result<(), Error> {
     if !present::report_is_error_free(report)? {
+        log_report_errors(report, log);
         return Err(Error::Refused(
             "upd reported errors while auditing the updated tree; refusing to publish a partial result"
                 .to_string(),
@@ -1757,7 +1760,36 @@ async fn invoke_updater(
         .code()
         .is_some_and(|code| invocation.accepted.contains(&code));
     if !accepted {
-        let message = format!("{} ({})", invocation.failed, output.status);
+        // A failed command still prints its report, and the report is the
+        // only place that says which file failed and why.
+        let errors = serde_json::from_slice::<Value>(&output.stdout)
+            .map(|report| report_errors(&report))
+            .unwrap_or_default();
+        for error in &errors {
+            log.line(format_args!("upd error: {error}"));
+        }
+        let mut message = format!("{} ({})", invocation.failed, output.status);
+        match errors.as_slice() {
+            [] => {}
+            [only] => message.push_str(&format!(": {}", first_line(only))),
+            [first, rest @ ..] => message.push_str(&format!(
+                ": {} (and {} more, listed above)",
+                first_line(first),
+                rest.len()
+            )),
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if settings.no_build
+            && errors
+                .iter()
+                .map(String::as_str)
+                .chain([stderr.as_ref()])
+                .any(|text| text.contains(NO_BUILD_REFUSAL))
+        {
+            log.line(NO_BUILD_HINT);
+            message.push_str(". ");
+            message.push_str(NO_BUILD_HINT);
+        }
         return Err(match output.status.code() {
             Some(3) => Error::Network(message),
             Some(4) => Error::Input(message),
@@ -1772,6 +1804,96 @@ async fn invoke_updater(
         Err(error) => Err(Error::Io(format!(
             "the updater report is not a single JSON document: {error}"
         ))),
+    }
+}
+
+/// What uv prints when `UV_NO_BUILD` keeps it from locking a release that is
+/// published only as a source distribution.
+const NO_BUILD_REFUSAL: &str = "building from source is disabled";
+
+/// What to do about [`NO_BUILD_REFUSAL`] in a lock job. uv's own hint cannot
+/// know the job set `UV_NO_BUILD` or which setting lifts it.
+const NO_BUILD_HINT: &str = "The lock job runs uv with UV_NO_BUILD=1, so it cannot lock a release published only as a source distribution; set lock_build = true under [automation] in the project's .updrc.toml to let it build them";
+
+/// The most characters of an updater error a failure message quotes.
+const QUOTED_ERROR_WIDTH: usize = 300;
+
+/// The first line of `error`, bounded, for a one-line failure message.
+fn first_line(error: &str) -> String {
+    let line = error.lines().next().unwrap_or_default();
+    if line.chars().count() > QUOTED_ERROR_WIDTH {
+        let cut: String = line.chars().take(QUOTED_ERROR_WIDTH).collect();
+        format!("{cut}...")
+    } else {
+        line.to_string()
+    }
+}
+
+/// Every error an updater report carries, each as one entry: an update
+/// report's per-file errors as `file: kind: message`, an audit report's own
+/// errors, and each distinct failure of a security fix with the packages it
+/// rolled back.
+fn report_errors(report: &Value) -> Vec<String> {
+    let mut errors = Vec::new();
+    let describe = |error: &Value| match error {
+        Value::String(text) => Some(text.clone()),
+        Value::Object(fields) => {
+            let message = fields.get("message").and_then(Value::as_str)?;
+            let parts = [
+                fields.get("file").and_then(Value::as_str),
+                fields.get("kind").and_then(Value::as_str),
+                Some(message),
+            ];
+            Some(parts.into_iter().flatten().collect::<Vec<_>>().join(": "))
+        }
+        _ => None,
+    };
+    let listed = |value: &Value| {
+        value["errors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(describe)
+            .collect::<Vec<_>>()
+    };
+    for file in report["files"].as_array().into_iter().flatten() {
+        errors.extend(listed(file));
+    }
+    errors.extend(listed(report));
+
+    let mut failed: Vec<(&str, Vec<&str>)> = Vec::new();
+    for fix in report["fixes"].as_array().into_iter().flatten() {
+        let (Some("failed" | "rolled_back"), Some(error)) =
+            (fix["status"].as_str(), fix["error"].as_str())
+        else {
+            continue;
+        };
+        let package = fix["package"].as_str().unwrap_or("an unnamed package");
+        match failed.iter_mut().find(|(seen, _)| *seen == error) {
+            Some((_, packages)) => {
+                if !packages.contains(&package) {
+                    packages.push(package);
+                }
+            }
+            None => failed.push((error, vec![package])),
+        }
+    }
+    errors.extend(
+        failed
+            .into_iter()
+            .map(|(error, packages)| format!("security fix for {}: {error}", packages.join(", "))),
+    );
+
+    let mut seen = std::collections::HashSet::new();
+    errors.retain(|error| seen.insert(error.clone()));
+    errors
+}
+
+/// Logs every error `report` carries, so a refusal that follows names its
+/// cause in the job log.
+fn log_report_errors(report: &Value, log: &Log) {
+    for error in report_errors(report) {
+        log.line(format_args!("upd error: {error}"));
     }
 }
 
@@ -2106,6 +2228,68 @@ mod tests {
                 .unwrap()
                 .paths,
             vec!["api", "web", "docs"]
+        );
+    }
+
+    #[test]
+    fn an_update_report_lists_each_file_error_with_its_file_and_kind() {
+        let report = json!({
+            "files": [
+                {"path": "Dockerfile", "errors": [
+                    {"file": "Dockerfile", "kind": "registry", "message": "HTTP 403"}
+                ]},
+                {"path": "pyproject.toml", "errors": []},
+                {"path": "Cargo.toml", "errors": [
+                    {"file": "Cargo.toml", "kind": "network", "message": "rate limited"}
+                ]}
+            ],
+            "summary": {"errors": 2}
+        });
+        assert_eq!(
+            report_errors(&report),
+            [
+                "Dockerfile: registry: HTTP 403",
+                "Cargo.toml: network: rate limited"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_audit_report_lists_its_errors_and_each_fix_failure_once() {
+        let fix = |package: &str, status: &str, error: Option<&str>| json!({"package": package, "status": status, "error": error});
+        let report = json!({
+            "errors": ["Batch query failed"],
+            "fixes": [
+                fix("first", "rolled_back", Some("uv lock failed")),
+                fix("second", "rolled_back", Some("uv lock failed")),
+                fix("third", "failed", Some("cargo update failed")),
+                fix("fourth", "applied", None),
+                fix("fifth", "unfixable", Some("no release resolves it")),
+            ]
+        });
+        assert_eq!(
+            report_errors(&report),
+            [
+                "Batch query failed",
+                "security fix for first, second: uv lock failed",
+                "security fix for third: cargo update failed"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_report_without_errors_lists_none() {
+        assert!(report_errors(&json!({"files": [{"errors": []}], "errors": []})).is_empty());
+        assert!(report_errors(&json!(null)).is_empty());
+    }
+
+    #[test]
+    fn a_quoted_error_is_its_first_line_and_bounded() {
+        assert_eq!(first_line("one\ntwo"), "one");
+        let long = "x".repeat(QUOTED_ERROR_WIDTH + 50);
+        assert_eq!(
+            first_line(&long),
+            format!("{}...", "x".repeat(QUOTED_ERROR_WIDTH))
         );
     }
 

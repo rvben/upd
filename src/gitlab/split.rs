@@ -44,6 +44,9 @@ const BUNDLE: &str = "base.bundle";
 const RESULT_DIR: &str = "result";
 const RESULT: &str = "result.json";
 const RESULT_PATCH: &str = "result.patch";
+/// Where the updater reports go, below the work directory, one directory
+/// per job: the lock job's artifacts carry it whether the job passed or not.
+const REPORTS_DIR: &str = "reports";
 /// The ref the bundle carries the base commit under.
 const BASE_REF: &str = "refs/upd/base";
 /// The largest file `publish` reads from the lock job.
@@ -338,14 +341,18 @@ pub async fn prepare(
             Session::open(major, log).await?
         }
     };
+    let checkout = session.settings.project_dir.clone();
     if !lock {
         let proposal = session.propose().await?;
+        keep_reports(&checkout, dir, "prepare", log);
         finish(&mut report, Step::Finished(proposal))?;
         return Ok(report);
     }
 
     let mut security = None;
-    let (presentation, changed) = match session.build(&mut security).await? {
+    let built = session.build(&mut security).await?;
+    keep_reports(&checkout, dir, "prepare", log);
+    let (presentation, changed) = match built {
         Build::Done(outcome) => {
             finish(
                 &mut report,
@@ -358,7 +365,6 @@ pub async fn prepare(
             changed,
         } => (presentation, changed),
     };
-    let checkout = session.settings.project_dir.clone();
     let lockfiles = lockfiles_to_refresh(&session.git, &checkout, security.as_ref()).await?;
     if lockfiles.is_empty() {
         let outcome = session.publish(presentation, changed).await?;
@@ -525,7 +531,9 @@ pub async fn lock_worker(dir: &Path, updater: PathBuf, log: &Log) -> Result<Step
         worker.config = Some(path);
     }
     let settings = lane_settings(worker, work.lane)?;
-    let applied = run::apply_changes(&settings, &git, log).await?;
+    let applied = run::apply_changes(&settings, &git, log).await;
+    keep_reports(&checkout, dir, "lock", log);
+    let applied = applied?;
     git.run(["add", "--all"]).await?;
     let patch = git
         .bytes([
@@ -1113,6 +1121,40 @@ fn create_empty_dir(dir: &Path) -> Result<(), Error> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::create_dir_all(dir)
             .map_err(|error| Error::Io(format!("cannot create {}: {error}", dir.display()))),
         Err(error) => Err(Error::Io(format!("cannot read {}: {error}", dir.display()))),
+    }
+}
+
+/// Copies the updater reports `checkout` holds into `dir`, under
+/// [`REPORTS_DIR`] and the name of the job that wrote them, since the
+/// checkout is discarded with the job. The reports explain a failure, so
+/// this runs after a failed update too and never replaces its error: a
+/// report that cannot be kept is logged and the job goes on. Only regular
+/// files are copied, as repository code runs in a lock job's checkout.
+fn keep_reports(checkout: &Path, dir: &Path, job: &str, log: &Log) {
+    let source = checkout.join(run::ARTIFACT_DIR);
+    let target = dir.join(REPORTS_DIR).join(job);
+    let copy = || -> std::io::Result<()> {
+        let mut names: Vec<_> = fs::read_dir(&source)?
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .map(|entry| entry.file_name())
+            .filter(|name| Path::new(name).extension().is_some_and(|ext| ext == "json"))
+            .collect();
+        names.sort();
+        for name in names {
+            let Ok(content) = read_regular(&source.join(&name)) else {
+                continue;
+            };
+            fs::create_dir_all(&target)?;
+            fs::write(target.join(&name), content)?;
+        }
+        Ok(())
+    };
+    if let Err(error) = copy() {
+        log.line(format_args!(
+            "cannot keep the updater reports in {}: {error}",
+            target.display()
+        ));
     }
 }
 

@@ -490,7 +490,7 @@ fn build_schema() -> Value {
             },
             {
                 "name": "gitlab org lock-worker",
-                "description": "Lock mode, second job: regenerates the lockfiles without the token. Refuses to run with UPD_GITLAB_TOKEN set. Checks out the commit prepare bundled into --dir, confirms every lock tool the lockfiles need is on PATH, runs the same security fixes and update with lockfile regeneration (UV_NO_BUILD=1 unless the project sets [automation] lock_build = true), and writes the whole change as a patch with the reports into --dir/result, which must not exist yet. It pushes nothing and needs no GitLab access; gitlab org publish decides what of its result to trust. Progress goes to stderr",
+                "description": "Lock mode, second job: regenerates the lockfiles without the token. Refuses to run with UPD_GITLAB_TOKEN set. Checks out the commit prepare bundled into --dir, confirms every lock tool the lockfiles need is on PATH, runs the same security fixes and update with lockfile regeneration (UV_NO_BUILD=1 unless the project sets [automation] lock_build = true), and writes the whole change as a patch with the reports into --dir/result, which must not exist yet. Copies the updater's JSON reports into --dir/reports/lock whether it succeeds or fails, beside those gitlab org prepare left in --dir/reports/prepare. When the updater fails, each error it reported goes to stderr as an 'upd error:' line and the first is named in the error message. It pushes nothing and needs no GitLab access; gitlab org publish decides what of its result to trust. Progress goes to stderr",
                 "effects": "non_idempotent",
                 "mutating": true,
                 "cardinality": "single",

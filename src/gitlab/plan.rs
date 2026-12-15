@@ -626,8 +626,8 @@ fi"#,
                 format!("lock-{name}"),
                 format!("publish-{name}"),
             );
-            // Each job's artifacts are readable only by the jobs that need
-            // them: nobody downloads a project's work from the UI or API.
+            // Nobody downloads a project's work from the UI or API: the
+            // archive carries the repository as a Git bundle.
             let mut value = with_token(job(
                 &settings.image,
                 &settings.runner_tags,
@@ -644,7 +644,16 @@ fi"#,
                 vec![json!({"job": prepare})],
                 vec![format!("{binary} gitlab org lock-worker --dir {work}")],
             );
-            value["artifacts"] = json!({"expire_in": "1 day", "access": "none", "paths": [format!("{work}/result/")]});
+            // The lock job's archive holds its result and the updater
+            // reports of both jobs, which say why a lane failed, so it is
+            // kept on failure too and readable by the central project's
+            // developers.
+            value["artifacts"] = json!({
+                "when": "always",
+                "expire_in": "1 day",
+                "access": "developer",
+                "paths": [format!("{work}/result/"), format!("{work}/reports/")],
+            });
             jobs.insert(lock.clone(), value);
 
             // Publish waits for the lock job but takes none of its
@@ -941,10 +950,13 @@ mod tests {
                     ".upd-ci/bin/upd gitlab org lock-worker --dir {work}"
                 ))]
             );
-            assert_eq!(lock["artifacts"]["access"], "none");
+            // The reports explain a failed lane, so the archive is kept
+            // then too, where the central project's developers can read it.
+            assert_eq!(lock["artifacts"]["access"], "developer");
+            assert_eq!(lock["artifacts"]["when"], "always");
             assert_eq!(
                 lock["artifacts"]["paths"],
-                json!([format!("{work}/result/")])
+                json!([format!("{work}/result/"), format!("{work}/reports/")])
             );
             let publish = &pipeline[format!("publish-{suffix}").as_str()];
             // Publish orders itself after the lock job without taking its

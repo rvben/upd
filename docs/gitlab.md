@@ -722,6 +722,29 @@ Since GitLab 19.0 a project can also accept Git pushes from the job tokens of
 projects on its job token allowlist. Do not give the central project that
 access to any other project: every lock job holds its job token.
 
+#### Diagnosing a failed lane
+
+A `prepare` or lock job whose updater fails prints every error the updater
+reported to its job log, one `upd error:` line each: the file, the kind of
+error and the message for an update, and the packages a failed security fix
+covers. The job's final error names the first of them.
+
+The lock job also keeps the updater's JSON reports, whether it passes or fails,
+in its artifact archive: `reports/prepare/` holds the reports of the `prepare`
+job and `reports/lock/` its own. The `prepare` reports reach the archive through
+the lock job, which runs repository code, so read them as that project's
+account of its run. A `prepare` job that fails starts no lock job; its log is
+then the record.
+
+When `publish` refuses a manifest because it differs from the planned edit, the
+error quotes the differing lines, the planned ones marked `-` and the lock
+job's marked `+`.
+
+A lock job that cannot lock a release published only as a source distribution
+says so and names the setting: `lock_build = true` in the project's
+`[automation]` table lets uv build it, which runs that package's build code in
+the lock job.
+
 #### Requirements
 
 - **An upd release with lock mode**, chosen by `upd_version` and
@@ -769,8 +792,12 @@ project's code from another project's lock job. Every child job runs in the
 central project, and GitLab lets a job's token download the other jobs'
 artifacts through the runner API whatever their `artifacts:access` setting, so
 a malicious lock job can read the Git bundles that `prepare` hands to the other
-lock jobs. upd keeps these artifacts for one day and hides them from the UI and
-API (`access: none`). Where the group's projects must stay confidential from
+lock jobs. upd keeps these artifacts for one day. It hides the `prepare`
+archive, which carries the repository, from the UI and API (`access: none`).
+The lock job's archive holds no source beyond the manifest and lockfile changes
+in its patch, and members of the central project with the Developer role or
+higher can download it (see [Diagnosing a failed lane](#diagnosing-a-failed-lane)).
+Where the group's projects must stay confidential from
 one another, do not enable lock mode for projects whose authors you do not
 trust with the rest of the group's code, and set the central project's CI/CD
 visibility to **Only project members**, which keeps jobs in other projects out.

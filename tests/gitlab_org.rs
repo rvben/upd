@@ -1739,6 +1739,21 @@ version=1.1.0 bump=minor majors=0 minors=1
 case " $* " in
   *" --only-bump major "*) version=2.0.0 bump=major majors=1 minors=0 ;;
 esac
+failure=""
+case "$scenario:$locking" in
+  registry-fails:*)
+    failure='{"file":"Dockerfile","kind":"registry","message":"registry.example.test/base: HTTP 403 Forbidden"},{"file":"pyproject.toml","kind":"network","message":"GitHub API rate limit exceeded"}' ;;
+  lock-fails:1)
+    failure='{"file":"pyproject.toml","kind":"lockfile","message":"uv lock failed: the resolver gave up"}' ;;
+  uv-sdist:1)
+    failure='{"file":"pyproject.toml","kind":"lockfile","message":"uv lock failed: error: No solution found when resolving dependencies\n  cause: Because example==1.1.0 has no usable wheels, your project'"'"'s requirements are unsatisfiable.\n\nhint: Wheels are required for `example` because building from source is disabled for all packages (i.e., with `--no-build`)"}' ;;
+esac
+if [ -n "$failure" ]; then
+  cat <<JSON
+{"command":"update","mode":"applied","files":[{"path":"pyproject.toml","file_type":"test","lang":"test","updates":[],"pinned":[],"ignored":[],"errors":[$failure],"warnings":[]}],"summary":{"files_scanned":1,"files_with_changes":0,"updates_total":0,"updates_major":0,"updates_minor":0,"updates_patch":0,"pinned":0,"ignored":0,"errors":1,"warnings":0}}
+JSON
+  exit 2
+fi
 file=pyproject.toml
 case "$scenario" in
   cargo-transitive)
@@ -1909,10 +1924,22 @@ impl Org {
             name: lock_job_name(id, lane),
             status: if outcome.0 == 0 { "success" } else { "failed" },
             root: self.temp.path().to_path_buf(),
-            paths: vec![format!("{}/result/", job_dir_arg(id, lane))],
+            paths: vec![
+                format!("{}/result/", job_dir_arg(id, lane)),
+                format!("{}/reports/", job_dir_arg(id, lane)),
+            ],
             upload: Upload::default(),
         });
         outcome
+    }
+
+    /// The updater report `name` that `job` (prepare or lock) of project
+    /// `id`'s `lane` kept for the lock job's artifacts.
+    fn kept_report(&self, id: u64, lane: &str, job: &str, name: &str) -> Value {
+        let path = self.job_dir(id, lane).join("reports").join(job).join(name);
+        let content = fs::read(&path)
+            .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+        serde_json::from_slice(&content).unwrap()
     }
 
     /// Every updater invocation for the project at `path`, one per line.
@@ -2096,6 +2123,119 @@ async fn a_lock_project_is_relocked_without_the_token_and_published_with_it() {
     let (code, report, stderr) = org.publish(82, "ordinary");
     assert_eq!(code, 0, "{report:#}\n{stderr}");
     assert_eq!(report["result"]["outcome"], "published", "{report:#}");
+}
+
+/// The message of the error object a failed job prints last on stderr.
+fn error_message(stderr: &str) -> String {
+    let line = stderr
+        .lines()
+        .rev()
+        .find(|line| line.starts_with("{\"error\""))
+        .unwrap_or_else(|| panic!("no error object on stderr: {stderr}"));
+    let error: Value = serde_json::from_str(line).unwrap();
+    error["error"]["message"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn a_failed_prepare_names_every_error_the_updater_reported() {
+    let (mut org, _toolbox) = Org::locking().await;
+    uv_project(
+        &mut org,
+        101,
+        "acme/forbidden",
+        LOCK_OPTED_IN,
+        "registry-fails",
+    );
+    org.serve().await;
+
+    let (code, report, stderr) = org.prepare(101, "ordinary");
+    assert_eq!(code, 2, "{report:#}\n{stderr}");
+    for error in [
+        "upd error: Dockerfile: registry: registry.example.test/base: HTTP 403 Forbidden",
+        "upd error: pyproject.toml: network: GitHub API rate limit exceeded",
+    ] {
+        assert!(stderr.contains(error), "{stderr}");
+    }
+    assert_eq!(
+        error_message(&stderr),
+        "the updater failed (exit status: 2): Dockerfile: registry: \
+         registry.example.test/base: HTTP 403 Forbidden (and 1 more, listed above)"
+    );
+}
+
+#[tokio::test]
+async fn a_lock_job_keeps_the_updater_reports_of_both_jobs_whether_it_passes_or_fails() {
+    let (mut org, toolbox) = Org::locking().await;
+    uv_project(&mut org, 102, "acme/passes", LOCK_OPTED_IN, "uv");
+    uv_project(&mut org, 103, "acme/fails", LOCK_OPTED_IN, "lock-fails");
+    org.serve().await;
+
+    prepare_and_lock(&org, &toolbox, 102, "ordinary");
+    for job in ["prepare", "lock"] {
+        let report = org.kept_report(102, "ordinary", job, "upd-report.json");
+        assert_eq!(report["summary"]["updates_total"], 1, "{job}: {report:#}");
+    }
+
+    let (code, report, stderr) = org.prepare(103, "ordinary");
+    assert_eq!(code, 0, "{report:#}\n{stderr}");
+    let (code, report, stderr) =
+        org.lock_worker(103, "ordinary", &[&toolbox.lock_tools, &toolbox.base]);
+    assert_eq!(code, 2, "{report:#}\n{stderr}");
+    assert!(
+        stderr
+            .contains("upd error: pyproject.toml: lockfile: uv lock failed: the resolver gave up"),
+        "{stderr}"
+    );
+    let report = org.kept_report(103, "ordinary", "prepare", "upd-report.json");
+    assert_eq!(report["summary"]["errors"], 0, "{report:#}");
+    let report = org.kept_report(103, "ordinary", "lock", "upd-report.json");
+    assert_eq!(
+        report["files"][0]["errors"][0]["message"], "uv lock failed: the resolver gave up",
+        "{report:#}"
+    );
+    assert!(
+        !org.job_dir(103, "ordinary").join("result").exists(),
+        "a failed lock job wrote a result"
+    );
+    // The archive a failed lock job uploads carries the reports.
+    let archive = org
+        .jobs
+        .named(PIPELINE, &lock_job_name(103, "ordinary"))
+        .archive();
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(archive)).unwrap();
+    let kept = format!(
+        "{}/reports/lock/upd-report.json",
+        job_dir_arg(103, "ordinary")
+    );
+    assert!(archive.by_name(&kept).is_ok(), "no {kept} in the archive");
+}
+
+#[tokio::test]
+async fn a_source_only_pin_that_cannot_be_locked_points_at_lock_build() {
+    let (mut org, toolbox) = Org::locking().await;
+    uv_project(&mut org, 104, "acme/sdist", LOCK_OPTED_IN, "uv-sdist");
+    uv_project(
+        &mut org,
+        105,
+        "acme/sdist-building",
+        "[automation]\ndependency_updates = true\nlock = true\nlock_build = true\n",
+        "uv-sdist",
+    );
+    org.serve().await;
+
+    let hint = "set lock_build = true under [automation] in the project's .updrc.toml";
+    for (id, hinted) in [(104, true), (105, false)] {
+        let (code, report, stderr) = org.prepare(id, "ordinary");
+        assert_eq!(code, 0, "{report:#}\n{stderr}");
+        let (code, report, stderr) =
+            org.lock_worker(id, "ordinary", &[&toolbox.lock_tools, &toolbox.base]);
+        assert_eq!(code, 2, "{report:#}\n{stderr}");
+        assert!(
+            stderr.contains("building from source is disabled"),
+            "{stderr}"
+        );
+        assert_eq!(error_message(&stderr).contains(hint), hinted, "{stderr}");
+    }
 }
 
 #[tokio::test]
