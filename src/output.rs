@@ -38,8 +38,10 @@ impl ErrorEntry {
     /// Construct an error with a known file path.
     ///
     /// The `kind` argument is one of the documented error categories:
-    /// `"network"`, `"parse"`, `"registry"`, `"io"`, `"lockfile"` (the
-    /// file's lockfile could not be refreshed under `--lock`), or `"other"`.
+    /// `"network"`, `"rate_limit"` (a registry throttled the lookup, which
+    /// says nothing about the dependency), `"parse"`, `"registry"`, `"io"`,
+    /// `"lockfile"` (the file's lockfile could not be refreshed under
+    /// `--lock`), or `"other"`.
     pub fn with_file(
         file: impl Into<String>,
         kind: &'static str,
@@ -54,9 +56,33 @@ impl ErrorEntry {
     }
 }
 
+/// One update error of a file, classified, naming its dependency when the
+/// message is a throttled lookup of the form `<dependency>: <rate limit>`.
+fn update_error(file: String, message: &str) -> ErrorEntry {
+    let kind = classify_update_error(message);
+    let package = (kind == "rate_limit")
+        .then(|| {
+            let (package, _) = message
+                .split_once(&format!(": {}", crate::registry::GITHUB_RATE_LIMIT))
+                .or_else(|| message.split_once(": Rate limited while fetching"))?;
+            (!package.is_empty() && !package.contains(": ")).then(|| package.to_string())
+        })
+        .flatten();
+    ErrorEntry {
+        file: Some(file),
+        package,
+        kind,
+        message: message.to_string(),
+    }
+}
+
 fn classify_update_error(message: &str) -> &'static str {
     let lower = message.to_ascii_lowercase();
-    if lower.contains("error sending request")
+    if message.contains(crate::registry::GITHUB_RATE_LIMIT)
+        || message.contains("Rate limited while fetching")
+    {
+        "rate_limit"
+    } else if lower.contains("error sending request")
         || lower.contains("timed out")
         || lower.contains("connection")
     {
@@ -961,7 +987,7 @@ pub fn build_update_file_report(
     let errors = result
         .errors
         .iter()
-        .map(|msg| ErrorEntry::with_file(path_str.clone(), classify_update_error(msg), msg.clone()))
+        .map(|msg| update_error(path_str.clone(), msg))
         .collect();
 
     UpdateFileReport {
@@ -1706,6 +1732,40 @@ mod tests {
 
         assert_eq!(json["errors"][0]["kind"], "registry");
         assert_eq!(json["errors"][1]["kind"], "network");
+    }
+
+    #[test]
+    fn update_file_report_marks_a_rate_limited_lookup_and_names_its_dependency() {
+        let limit = crate::registry::GITHUB_RATE_LIMIT;
+        let result = UpdateResult {
+            errors: vec![
+                format!("acme/tool: {limit} while fetching Repository 'acme/tool' (HTTP 403)."),
+                "example: Rate limited while fetching Package 'example' (HTTP 429).".into(),
+                format!("acme/action@v1: failed to resolve target SHA: {limit} (HTTP 403)."),
+                "acme/private: Access denied for Repository 'acme/private' (HTTP 403).".into(),
+            ],
+            ..Default::default()
+        };
+        let report = build_update_file_report(
+            Path::new("Dockerfile"),
+            FileType::Dockerfile,
+            &result,
+            None,
+            stub_classify,
+        );
+        let json = serde_json::to_value(report).unwrap();
+        let errors = json["errors"].as_array().unwrap();
+
+        assert_eq!(errors[0]["kind"], "rate_limit");
+        assert_eq!(errors[0]["package"], "acme/tool");
+        assert_eq!(errors[1]["kind"], "rate_limit");
+        assert_eq!(errors[1]["package"], "example");
+        // A throttled step of a longer check is still a rate limit, but the
+        // text before it is not a dependency name.
+        assert_eq!(errors[2]["kind"], "rate_limit");
+        assert!(errors[2].get("package").is_none(), "{}", errors[2]);
+        assert_eq!(errors[3]["kind"], "registry");
+        assert!(errors[3].get("package").is_none(), "{}", errors[3]);
     }
 
     #[test]

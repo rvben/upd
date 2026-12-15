@@ -213,6 +213,10 @@ pub fn is_ref_not_found(error: &anyhow::Error) -> bool {
     error.downcast_ref::<RefNotFound>().is_some()
 }
 
+/// How an error for a spent GitHub rate limit begins. Reports classify the
+/// error by this text, so it is written in one place.
+pub const GITHUB_RATE_LIMIT: &str = "GitHub rate limit reached";
+
 /// Create a descriptive error message for HTTP failures
 /// Helps users understand why a request failed and what to do
 ///

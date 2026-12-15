@@ -26,6 +26,8 @@ type ReleaseListCache = HashMap<(String, String), Arc<OnceCell<RepoReleases>>>;
 pub struct GitHubReleasesRegistry {
     client: Client,
     api_url: String,
+    /// Whether requests carry a token, which decides what a refusal suggests.
+    authenticated: bool,
     release_assets: Mutex<ReleaseCache>,
     asset_bytes: Mutex<AssetCache>,
     tags: Mutex<TagCache>,
@@ -282,10 +284,12 @@ impl GitHubReleasesRegistry {
         let accept = HeaderValue::from_static("application/vnd.github+json");
         headers.insert(ACCEPT, accept);
 
+        let mut authenticated = false;
         if let Some(tok) = token
             && let Ok(value) = HeaderValue::from_str(&format!("Bearer {}", tok))
         {
             headers.insert(AUTHORIZATION, value);
+            authenticated = true;
         }
 
         let user_agent = concat!("upd/", env!("CARGO_PKG_VERSION"));
@@ -303,11 +307,34 @@ impl GitHubReleasesRegistry {
         Self {
             client,
             api_url,
+            authenticated,
             release_assets: Default::default(),
             asset_bytes: Default::default(),
             tags: Default::default(),
             releases: Default::default(),
         }
+    }
+
+    /// The message for a response GitHub refused. A spent rate limit says so
+    /// and names the remedy, because the same status with other headers means
+    /// the repository cannot be read at all.
+    fn refusal(&self, response: &reqwest::Response, entity: &str, subject: &str) -> String {
+        let status = response.status();
+        if is_rate_limited(status, response.headers()) {
+            let remedy = if self.authenticated {
+                "Wait for the limit to reset."
+            } else {
+                "Set GITHUB_TOKEN to raise the limit."
+            };
+            return format!(
+                "{} while fetching {entity} '{subject}' (HTTP {}). {remedy}",
+                super::GITHUB_RATE_LIMIT,
+                status.as_u16(),
+            );
+        }
+        let hint = (status.as_u16() == 403 && !self.authenticated)
+            .then_some("Set GITHUB_TOKEN if it needs authentication.");
+        http_error_message(status, entity, subject, hint)
     }
 
     /// Check `GITHUB_TOKEN`, then `GH_TOKEN`, then fall back to the token an
@@ -365,7 +392,7 @@ impl GitHubReleasesRegistry {
                 return Ok(None);
             }
             if !status.is_success() {
-                return Err(repository_error(status, subject));
+                return Err(anyhow!(self.refusal(&response, "Repository", subject)));
             }
 
             let next = next_page_url(response.headers(), &self.api_url)?;
@@ -406,7 +433,14 @@ impl GitHubReleasesRegistry {
                 self.get_all_pages::<TagResponse>(url, &subject, "tags")
                     .await?
                     .map(Arc::new)
-                    .ok_or_else(|| repository_error(reqwest::StatusCode::NOT_FOUND, &subject))
+                    .ok_or_else(|| {
+                        anyhow!(http_error_message(
+                            reqwest::StatusCode::NOT_FOUND,
+                            "Repository",
+                            &subject,
+                            None,
+                        ))
+                    })
             })
             .await?;
         Ok(Arc::clone(tags))
@@ -638,11 +672,7 @@ impl GitHubReleasesRegistry {
         let response = get_with_retry(&self.client, url.as_str()).await?;
         if !response.status().is_success() {
             let status = response.status();
-            let hint = match status.as_u16() {
-                403 | 429 => Some("Set GITHUB_TOKEN to increase the API rate limit."),
-                _ => None,
-            };
-            let message = http_error_message(status, "Git ref", subject, hint);
+            let message = self.refusal(&response, "Git ref", subject);
             return Err(match status.as_u16() {
                 404 | 422 => RefNotFound::new(message).into(),
                 _ => anyhow!(message),
@@ -720,13 +750,22 @@ impl std::fmt::Display for ListTooLong {
 
 impl std::error::Error for ListTooLong {}
 
-/// A failed repository request, with the token hint when it was throttled.
-fn repository_error(status: reqwest::StatusCode, subject: &str) -> anyhow::Error {
-    let hint = match status.as_u16() {
-        403 | 429 => Some("Set GITHUB_TOKEN to increase the API rate limit."),
-        _ => None,
-    };
-    anyhow!(http_error_message(status, "Repository", subject, hint))
+/// Whether GitHub refused a request because a rate limit is spent, not
+/// because of what was asked for. GitHub answers an exhausted primary limit
+/// with 403 or 429 and `x-ratelimit-remaining: 0`, and a secondary limit with
+/// 403 or 429 and `retry-after`; a 403 carrying neither is about access.
+fn is_rate_limited(status: reqwest::StatusCode, headers: &HeaderMap) -> bool {
+    match status.as_u16() {
+        429 => true,
+        403 => {
+            headers
+                .get("x-ratelimit-remaining")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|remaining| remaining.trim() == "0")
+                || headers.contains_key(reqwest::header::RETRY_AFTER)
+        }
+        _ => false,
+    }
 }
 
 /// Tags dated per release track when a repository publishes no releases.
@@ -1022,15 +1061,10 @@ impl Registry for GitHubReleasesRegistry {
                 return Ok(release.tag_name);
             }
         } else if status.as_u16() != 404 {
-            let hint = match status.as_u16() {
-                403 | 429 => Some("Set GITHUB_TOKEN to increase the API rate limit."),
-                _ => None,
-            };
-            return Err(anyhow!(http_error_message(
-                status,
+            return Err(anyhow!(self.refusal(
+                &response,
                 "Repository",
                 &format!("{}/{}", owner, repo),
-                hint,
             )));
         }
 
@@ -1109,16 +1143,8 @@ impl Registry for GitHubReleasesRegistry {
         let response = get_with_retry(&self.client, url.as_str()).await?;
         if !response.status().is_success() {
             let status = response.status();
-            let hint = match status.as_u16() {
-                403 | 429 => Some("Set GITHUB_TOKEN to increase the API rate limit."),
-                _ => None,
-            };
-            let message = http_error_message(
-                status,
-                "Git ref",
-                &format!("{owner}/{repo}@{reference}"),
-                hint,
-            );
+            let message =
+                self.refusal(&response, "Git ref", &format!("{owner}/{repo}@{reference}"));
             // This endpoint answers a ref that names no commit with 422 and the
             // body "No commit found for SHA", for a tag the repo never published
             // and for a string that is not a ref at all alike; 404 is how it
@@ -1204,7 +1230,7 @@ impl Registry for GitHubReleasesRegistry {
 
 #[cfg(test)]
 mod tests {
-    use super::super::is_ref_not_found;
+    use super::super::{GITHUB_RATE_LIMIT, is_ref_not_found};
     use super::*;
     use chrono::TimeZone;
     use wiremock::matchers::{method, path, query_param};
@@ -2234,27 +2260,71 @@ mod tests {
         assert_eq!(version, "v4.2.0");
     }
 
-    #[tokio::test]
-    async fn test_rate_limit_error_includes_token_hint() {
+    /// The error for a `releases/latest` lookup GitHub answers with `response`.
+    async fn refused_lookup(response: ResponseTemplate, token: Option<&str>) -> String {
         let server = MockServer::start().await;
-
         Mock::given(method("GET"))
             .and(path("/repos/actions/checkout/releases/latest"))
-            .respond_with(ResponseTemplate::new(403))
+            .respond_with(response)
             .mount(&server)
             .await;
-
-        let result = registry(&server)
+        GitHubReleasesRegistry::with_api_url_and_token(server.uri(), token.map(str::to_string))
             .get_latest_version("actions/checkout")
-            .await;
-        assert!(result.is_err());
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("403"), "Should mention 403: {}", err);
-        assert!(
-            err.contains("GITHUB_TOKEN"),
-            "Should hint about token: {}",
-            err
+            .await
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn a_spent_anonymous_rate_limit_is_reported_as_one_with_the_token_remedy() {
+        let spent = ResponseTemplate::new(403).insert_header("x-ratelimit-remaining", "0");
+        assert_eq!(
+            refused_lookup(spent, None).await,
+            "GitHub rate limit reached while fetching Repository 'actions/checkout' \
+             (HTTP 403). Set GITHUB_TOKEN to raise the limit."
         );
+    }
+
+    #[tokio::test]
+    async fn a_secondary_rate_limit_is_reported_as_a_rate_limit() {
+        let throttled = ResponseTemplate::new(403).insert_header("retry-after", "60");
+        let error = refused_lookup(throttled, None).await;
+        assert!(error.starts_with(GITHUB_RATE_LIMIT), "{error}");
+
+        let too_many = ResponseTemplate::new(429).insert_header("retry-after", "0");
+        let error = refused_lookup(too_many, None).await;
+        assert!(error.starts_with(GITHUB_RATE_LIMIT), "{error}");
+        assert!(error.contains("(HTTP 429)"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_spent_rate_limit_with_a_token_does_not_ask_for_a_token() {
+        let spent = ResponseTemplate::new(403).insert_header("x-ratelimit-remaining", "0");
+        assert_eq!(
+            refused_lookup(spent, Some("token")).await,
+            "GitHub rate limit reached while fetching Repository 'actions/checkout' \
+             (HTTP 403). Wait for the limit to reset."
+        );
+    }
+
+    #[tokio::test]
+    async fn a_forbidden_repository_with_quota_left_is_not_called_a_rate_limit() {
+        let forbidden = ResponseTemplate::new(403).insert_header("x-ratelimit-remaining", "41");
+        let error = refused_lookup(forbidden, None).await;
+        assert!(!error.contains(GITHUB_RATE_LIMIT), "{error}");
+        assert!(
+            error.starts_with("Access denied for Repository 'actions/checkout' (HTTP 403)."),
+            "{error}"
+        );
+        assert!(error.contains("may be private"), "{error}");
+        assert!(
+            error.contains("Set GITHUB_TOKEN if it needs authentication."),
+            "{error}"
+        );
+
+        let error = refused_lookup(ResponseTemplate::new(403), Some("token")).await;
+        assert!(!error.contains(GITHUB_RATE_LIMIT), "{error}");
+        assert!(!error.contains("GITHUB_TOKEN"), "{error}");
     }
 
     #[tokio::test]
