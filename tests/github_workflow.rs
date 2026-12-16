@@ -27,15 +27,12 @@ fn workflow_script(name: &str) -> String {
         .1;
     block
         .lines()
-        .take_while(|line| !line.starts_with("      - name: "))
+        // A literal block ends at the first line indented less than its content.
+        .take_while(|line| line.is_empty() || line.starts_with("          "))
         .map(|line| {
-            if line.is_empty() {
-                String::new()
-            } else {
-                line.strip_prefix("          ")
-                    .expect("script line keeps YAML indentation")
-                    .to_string()
-            }
+            line.strip_prefix("          ")
+                .unwrap_or_default()
+                .to_string()
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -1095,6 +1092,13 @@ fn publish_summary_step_honors_fail_on_blocked_for_a_blocked_security_fix() {
 #[test]
 fn publish_summary_step_alerts_prominently_on_a_blocked_self_pin() {
     fn run_summary(blocked_json: &str) -> String {
+        run_summary_with_archive(
+            blocked_json,
+            "https://github.example.test/rvben/upd/actions/runs/4242/artifacts/73",
+        )
+    }
+
+    fn run_summary_with_archive(blocked_json: &str, artifact_url: &str) -> String {
         let tmp = tempfile::tempdir().unwrap();
         let presentation_path = tmp.path().join("upd-presentation.json");
         let report_path = tmp.path().join("upd-report.json");
@@ -1121,10 +1125,7 @@ fn publish_summary_step_alerts_prominently_on_a_blocked_self_pin() {
             .arg("-c")
             .arg(workflow_script("Publish dependency summary"))
             .current_dir(tmp.path())
-            .env(
-                "ARTIFACT_URL",
-                "https://github.example.test/rvben/upd/actions/runs/4242/artifacts/73",
-            )
+            .env("ARTIFACT_URL", artifact_url)
             .env("FAIL_ON_BLOCKED", "false")
             .env("GITHUB_STEP_SUMMARY", &summary_path)
             .env("PRESENTATION", &presentation_path)
@@ -1171,6 +1172,16 @@ fn publish_summary_step_alerts_prominently_on_a_blocked_self_pin() {
         "an unrelated blocked package must not raise the self-pin alert\n{unrelated_summary}"
     );
     assert!(unrelated_summary.contains("### Could not update safely (1)"));
+    assert!(unrelated_summary.contains("[Download machine-readable JSON archive](https://"));
+
+    let without_archive = run_summary_with_archive(
+        r#"{"package":"some-other/action","current":"1.0.0",
+            "reason":"floating-major-tag",
+            "path":".github/workflows/ci.yml"}"#,
+        "",
+    );
+    assert!(without_archive.contains("no JSON archive was retained"));
+    assert!(!without_archive.contains("Download machine-readable"));
 }
 
 #[test]
@@ -2217,6 +2228,50 @@ fn no_change_dependency_run_still_records_its_publication_base() {
     );
     assert!(fs::read_to_string(output).unwrap().contains("base-sha="));
     assert!(WORKFLOW.contains("base-sha: ${{ steps.branch.outputs.base-sha }}"));
+}
+
+#[test]
+fn publisher_runs_only_for_a_proposal_or_a_rolling_branch_to_clean_up() {
+    let rebuild = |fixture: &Fixture| {
+        let output = fixture.runner_temp.join("rolling-output");
+        let _ = fs::remove_file(&output);
+        let result = isolated::command("bash")
+            .arg("-c")
+            .arg(workflow_script(
+                "Rebuild rolling branch from the default branch",
+            ))
+            .current_dir(&fixture.checkout)
+            .env("RUNNER_TEMP", &fixture.runner_temp)
+            .env("GITHUB_OUTPUT", &output)
+            .env("BASE_BRANCH", "main")
+            .env("BRANCH", BRANCH)
+            .env("READ_TOKEN", "fixture-token")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        fs::read_to_string(&output).unwrap()
+    };
+    let fixture = Fixture::new();
+    assert!(rebuild(&fixture).contains("rolling-branch-exists=false\n"));
+    git(
+        &fixture.checkout,
+        &["push", "origin", &format!("main:refs/heads/{BRANCH}")],
+    );
+    assert!(rebuild(&fixture).contains("rolling-branch-exists=true\n"));
+
+    let required = "inputs.publish && (steps.update.outputs.changed == 'true' || steps.branch.outputs.rolling-branch-exists == 'true')";
+    assert!(WORKFLOW.contains(&format!("publication-required: ${{{{ {required} }}}}")));
+    assert!(
+        WORKFLOW.contains(&format!("continue-on-error: ${{{{ !({required}) }}}}")),
+        "the report upload may fail only when no publisher downloads it"
+    );
+    assert!(WORKFLOW.contains(
+        "  publish:\n    needs: update\n    if: inputs.publish && needs.update.outputs.publication-required == 'true'\n"
+    ));
 }
 
 #[test]

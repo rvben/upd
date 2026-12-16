@@ -99,6 +99,7 @@ jobs:
       base-sha: ${{ steps.classify.outputs.base-sha }}
       changed: ${{ steps.classify.outputs.changed }}
       disposition: ${{ steps.classify.outputs.disposition }}
+      publication-required: ${{ steps.classify.outputs.publication-required }}
       residual: ${{ steps.classify.outputs.residual }}
       should-run: ${{ steps.policy.outputs.should-run }}
     steps:
@@ -146,6 +147,21 @@ jobs:
               exit 4
             fi
           done
+
+      # Read before any repository-controlled command runs. The full-history
+      # checkout has fetched every remote branch, so no credential is needed.
+      - name: Detect an existing rolling branch
+        id: rolling
+        env:
+          BRANCH: ${{ inputs.branch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          exists=false
+          if git show-ref --verify --quiet "refs/remotes/origin/${BRANCH}"; then
+            exists=true
+          fi
+          echo "branch-exists=$exists" >> "$GITHUB_OUTPUT"
 
       - name: Install verified upd release
         env:
@@ -396,7 +412,9 @@ jobs:
         env:
           ALLOWED_PATHS: ${{ inputs.allowed-paths }}
           AUTO_MERGE: ${{ inputs.auto-merge }}
+          PUBLISH: ${{ inputs.publish }}
           REPORT_DIR: ${{ runner.temp }}/upd-security-remediation
+          ROLLING_BRANCH_EXISTS: ${{ steps.rolling.outputs.branch-exists }}
         shell: bash
         run: |
           set -euo pipefail
@@ -419,6 +437,17 @@ jobs:
             disposition=partial_changed
           else
             disposition=residual_no_change
+          fi
+
+          # A clean result without a rolling branch leaves the publisher
+          # nothing to open, update or clean up.
+          publication_required=false
+          if [[ "$PUBLISH" == true ]]; then
+            if [[ "$changed" == true ]]; then
+              publication_required=true
+            elif [[ "$disposition" == clean_no_change && "$ROLLING_BRANCH_EXISTS" == true ]]; then
+              publication_required=true
+            fi
           fi
 
           read -r -a allowed <<< "$ALLOWED_PATHS"
@@ -699,6 +728,7 @@ jobs:
             echo "base-sha=$base_sha"
             echo "changed=$changed"
             echo "disposition=$disposition"
+            echo "publication-required=$publication_required"
             echo "residual=$residual"
           } >> "$GITHUB_OUTPUT"
           {
@@ -711,8 +741,25 @@ jobs:
             echo "- Base: $base_sha"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Hand the validated proposal to the publisher
+        if: steps.classify.outputs.publication-required == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: upd-security-remediation-${{ github.run_id }}
+          path: ${{ runner.temp }}/upd-security-remediation
+          if-no-files-found: error
+          retention-days: 14
+
+      # Evidence of an unresolved finding or a failed run. Nothing downloads it,
+      # so an unavailable artifact store must not decide the outcome. A clean
+      # result is fully described by the job summary.
       - name: Retain remediation evidence
-        if: always() && steps.policy.outputs.should-run == 'true'
+        if: >-
+          always() &&
+          steps.policy.outputs.should-run == 'true' &&
+          steps.classify.outputs.publication-required != 'true' &&
+          steps.classify.outputs.disposition != 'clean_no_change'
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: upd-security-remediation-${{ github.run_id }}
@@ -727,9 +774,7 @@ jobs:
       inputs.publish &&
       needs.generate.result == 'success' &&
       needs.generate.outputs.should-run == 'true' &&
-      (needs.generate.outputs.disposition == 'clean_changed' ||
-       needs.generate.outputs.disposition == 'partial_changed' ||
-       needs.generate.outputs.disposition == 'clean_no_change')
+      needs.generate.outputs.publication-required == 'true'
     # This input is independent of the build runner and build-controlled outputs.
     # Custom publishers must enforce admission and discard their guest per job.
     runs-on: ${{ inputs.publisher-runner }}
@@ -1097,7 +1142,7 @@ jobs:
         env:
           DISPOSITION: ${{ needs.generate.outputs.disposition }}
           GENERATE_RESULT: ${{ needs.generate.result }}
-          PUBLISH: ${{ inputs.publish }}
+          PUBLICATION_REQUIRED: ${{ needs.generate.outputs.publication-required }}
           PUBLISH_RESULT: ${{ needs.publish.result }}
           SHOULD_RUN: ${{ needs.generate.outputs.should-run }}
         shell: bash
@@ -1113,14 +1158,14 @@ jobs:
           fi
           case "$DISPOSITION" in
             clean_changed|clean_no_change)
-              if [[ "$PUBLISH" == true && "$PUBLISH_RESULT" != success ]]; then
+              if [[ "$PUBLICATION_REQUIRED" == true && "$PUBLISH_RESULT" != success ]]; then
                 echo "Security pull-request publication failed or was skipped" >&2
                 exit 1
               fi
               exit 0
               ;;
             partial_changed)
-              if [[ "$PUBLISH" == true && "$PUBLISH_RESULT" != success ]]; then
+              if [[ "$PUBLICATION_REQUIRED" == true && "$PUBLISH_RESULT" != success ]]; then
                 echo "Partial remediation publication failed or was skipped" >&2
               else
                 echo "Safe partial fixes were prepared, but vulnerabilities remain" >&2

@@ -53,7 +53,7 @@ def validate(base, allowed):
     for metadata, raw_path in zip(fields[::2], fields[1::2], strict=True):
         path = raw_path.decode('utf-8')
         if not any(PurePosixPath('/' + path).match('/' + pattern) for pattern in allowed):
-            raise ValueError('proposal path outside caller allowlist')
+            raise ValueError(f'proposal path outside caller allowlist: {path!r}')
         old_mode, new_mode, _, _, status = metadata.decode().lstrip(':').split()
         if new_mode != '100644' or status not in ('M', 'A'):
             raise ValueError('proposal must contain regular files only')

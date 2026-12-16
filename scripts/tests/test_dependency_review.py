@@ -40,6 +40,8 @@ class ReviewPolicy(unittest.TestCase):
         self.stale_dismissal = True
         self.old_reviews = []
         self.publisher_ok, self.changed = True, False
+        self.enforced = 'success'
+        self.artifact_names = ['upd-proposal', 'upd-report']
         self.path_contents = {}
         self.on_refresh = None
         self.contents = {self.base: 'version = 4\n[[package]]\nname = "test"\nversion = "1.0.0"\nchecksum = "old"\n', self.head: 'version = 4\n[[package]]\nname = "test"\nversion = "1.0.1"\nchecksum = "new"\n'}
@@ -73,9 +75,9 @@ class ReviewPolicy(unittest.TestCase):
         if suffix == '/actions/runs/7':
             return self.run
         if '/jobs?' in suffix:
-            return {'jobs': [dict(name='update / publish', conclusion='success' if self.publisher_ok else 'failure', steps=[{'name': n, 'conclusion': 'success'} for n in ['Enforce publisher proposal policy', 'Publish rolling pull request']])]}
+            return {'jobs': [dict(name='update / publish', conclusion='success' if self.publisher_ok else 'failure', steps=[{'name': 'Enforce publisher proposal policy', 'conclusion': self.enforced}, {'name': 'Publish rolling pull request', 'conclusion': 'success'}])]}
         if '/artifacts?' in suffix:
-            return {'artifacts': [dict(name=n, id=i, expired=False, workflow_run={'id': 7}) for i, n in enumerate(['upd-proposal', 'upd-report'])]}
+            return {'artifacts': [dict(name=n, id=i, expired=False, workflow_run={'id': 7}) for i, n in enumerate(self.artifact_names)]}
         if suffix.startswith('/pulls?'):
             return [self.pr]
         if suffix == '/pulls/1':
@@ -381,7 +383,7 @@ class ReviewPolicy(unittest.TestCase):
         self.assertNotIn('id-token: write', inputs)
         self.assertNotRegex(update, r'(?m)^    permissions:')
         header = publish.split('    steps:\n', 1)[0]
-        self.assertRegex(header, r'(?m)^    if: inputs\.publish$')
+        self.assertRegex(header, r"(?m)^    if: inputs\.publish && needs\.update\.outputs\.publication-required == 'true'$")
         self.assertRegex(header, r'(?m)^    needs: update$')
         for name in ('Package validated proposal', 'Transfer validated proposal to isolated publisher'):
             with self.subTest(step=name):
@@ -777,6 +779,21 @@ class ReviewPolicy(unittest.TestCase):
 
     def test_failed_isolated_publisher_is_rejected(self):
         self.publisher_ok = False
+        self.reject()
+
+    def test_a_run_that_only_removed_an_obsolete_branch_has_nothing_to_review(self):
+        self.enforced = 'skipped'
+        self.artifact_names = ['upd-report']
+        self.review()
+        self.assertEqual(self.approvals, [])
+
+    def test_a_skipped_policy_step_does_not_excuse_a_failed_publisher(self):
+        self.enforced = 'skipped'
+        self.publisher_ok = False
+        self.reject()
+
+    def test_a_proposal_whose_policy_step_failed_is_rejected(self):
+        self.enforced = 'failure'
         self.reject()
 
     def test_checksum_tampering_is_rejected(self):

@@ -226,12 +226,20 @@ The post-fix audit controls the lifecycle:
 | Result | Behavior |
 |--------|----------|
 | Complete and clean, with changes | Create or refresh the one-commit rolling security PR |
-| Complete and clean, without changes | Close and lease-delete only the obsolete remediation PR and branch |
+| Complete and clean, without changes | Succeed; with publishing enabled, also close and lease-delete a leftover rolling PR and branch |
 | Complete with residual findings and safe changes | Publish the partial fix, list residual findings, then fail visibly |
 | Residual findings without a safe change | Preserve remote state and fail |
 | Incomplete audit, invalid report, unexpected path, or failed validation | Preserve remote state and fail before credentials are minted |
 
-Pre-fix and post-fix JSON reports are retained for 14 days. Their vulnerability
+The publication job starts only when it has a proposal to publish or a rolling
+branch to clean up, so a clean run uses one build job and no artifact storage.
+Only that hand-off depends on the artifact store: evidence nothing downloads is
+uploaded on a best-effort basis, and an exhausted storage quota cannot turn a
+run without a proposal red.
+
+Pre-fix and post-fix JSON reports are retained for 14 days, except that a clean
+run without changes keeps them only when the publication job needs them to remove
+a leftover branch. Their vulnerability
 counts are described as OSV advisory records rather than unique CVEs because
 different database aliases can describe the same underlying issue. The normal
 read-only audit remains the sole SARIF publisher; uploading SARIF from an
@@ -518,7 +526,10 @@ The reusable workflow:
 - refuses ambiguous duplicate open pull requests;
 - refuses partial results when `upd` reports errors;
 - fails if preparation or validation leaves unexpected repository changes;
-- retains the JSON update report for seven days;
+- starts the publication job only for a proposal or a leftover rolling branch,
+  and only with publishing enabled;
+- retains the JSON update report for seven days when the artifact store accepts
+  it, which is required only when the publication job needs it;
 - creates or updates the automation-owned title and detailed description; and
 - closes the obsolete pull request and deletes its branch when no eligible
   updates remain.

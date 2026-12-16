@@ -798,6 +798,13 @@ jobs:
                       for s in publishers[0]["steps"]):
                   print("No proposal was published by this run.")
                   return
+              # The publisher enforces the policy on every proposal, so a successful
+              # publisher that skipped it only removed an obsolete rolling branch.
+              if len(publishers) == 1 and publishers[0]["conclusion"] == "success" and any(
+                      s["name"] == "Enforce publisher proposal policy" and s["conclusion"] == "skipped"
+                      for s in publishers[0]["steps"]):
+                  print("No proposal was published by this run.")
+                  return
               required_steps = {"Enforce publisher proposal policy", "Publish rolling pull request"}
               if len(publishers) != 1 or publishers[0]["conclusion"] != "success" or not required_steps.issubset(
                       {s["name"] for s in publishers[0]["steps"] if s["conclusion"] == "success"}):

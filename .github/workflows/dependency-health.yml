@@ -136,6 +136,7 @@ jobs:
     outputs:
       changed: ${{ steps.update.outputs.changed }}
       base-sha: ${{ steps.branch.outputs.base-sha }}
+      publication-required: ${{ inputs.publish && (steps.update.outputs.changed == 'true' || steps.branch.outputs.rolling-branch-exists == 'true') }}
       report-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       security-advisories-fixed: ${{ steps.security.outputs.advisories-fixed }}
     env:
@@ -267,6 +268,13 @@ jobs:
           trap 'rm -f "$askpass"' EXIT
           GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 git fetch --no-tags origin \
             "+refs/heads/${BASE_BRANCH}:refs/remotes/origin/${BASE_BRANCH}"
+          rolling_sha="$(GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 \
+            git ls-remote --heads origin "refs/heads/$BRANCH" | cut -f 1)"
+          rolling_branch_exists=false
+          if [[ -n "$rolling_sha" ]]; then
+            rolling_branch_exists=true
+          fi
+          echo "rolling-branch-exists=$rolling_branch_exists" >> "$GITHUB_OUTPUT"
           git switch --force-create "$BRANCH" "refs/remotes/origin/${BASE_BRANCH}"
           echo "base-sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
@@ -685,9 +693,12 @@ jobs:
             sha256sum upd-proposal.bundle > upd-proposal.bundle.sha256
           )
 
+      # Only the publisher downloads this report. Without a publication it is
+      # evidence, and an unavailable artifact store must not fail the run.
       - name: Retain machine-readable report
         id: report
         if: always()
+        continue-on-error: ${{ !(inputs.publish && (steps.update.outputs.changed == 'true' || steps.branch.outputs.rolling-branch-exists == 'true')) }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: upd-report
@@ -842,7 +853,11 @@ jobs:
             nested_lockfile_section +
             changed_files_section + validation_section + policy_section +
             "\n\n### Machine-readable evidence\n\n" +
-            "[Download machine-readable JSON archive](\($artifact_url)) · retained for 7 days"
+            (if $artifact_url == "" then
+               "The artifact store was unavailable, so no JSON archive was retained."
+             else
+               "[Download machine-readable JSON archive](\($artifact_url)) · retained for 7 days"
+             end)
           ' "$PRESENTATION" >> "$GITHUB_STEP_SUMMARY"
 
           # Reads the merged presentation, not the plain update REPORT: a
@@ -868,7 +883,7 @@ jobs:
 
   publish:
     needs: update
-    if: inputs.publish
+    if: inputs.publish && needs.update.outputs.publication-required == 'true'
     # This input is independent of the build runner and build-controlled outputs.
     # Custom publishers must enforce admission and discard their guest per job.
     runs-on: ${{ inputs.publisher-runner }}
@@ -1026,7 +1041,7 @@ jobs:
               for metadata, raw_path in zip(fields[::2], fields[1::2], strict=True):
                   path = raw_path.decode('utf-8')
                   if not any(PurePosixPath('/' + path).match('/' + pattern) for pattern in allowed):
-                      raise ValueError('proposal path outside caller allowlist')
+                      raise ValueError(f'proposal path outside caller allowlist: {path!r}')
                   old_mode, new_mode, _, _, status = metadata.decode().lstrip(':').split()
                   if new_mode != '100644' or status not in ('M', 'A'):
                       raise ValueError('proposal must contain regular files only')

@@ -473,6 +473,8 @@ fn classifier_builds_valid_metadata_patch_and_pull_request_body() {
         .current_dir(&fixture.checkout)
         .env("ALLOWED_PATHS", "Cargo.toml")
         .env("AUTO_MERGE", "false")
+        .env("PUBLISH", "true")
+        .env("ROLLING_BRANCH_EXISTS", "false")
         .env("GITHUB_OUTPUT", &fixture.output)
         .env("GITHUB_STEP_SUMMARY", &fixture.summary)
         .env("REPORT_DIR", &report_dir)
@@ -606,6 +608,8 @@ fn presentation_neutralizes_untrusted_markdown_and_control_characters() {
         .current_dir(&fixture.checkout)
         .env("ALLOWED_PATHS", "Cargo.toml")
         .env("AUTO_MERGE", "false")
+        .env("PUBLISH", "true")
+        .env("ROLLING_BRANCH_EXISTS", "false")
         .env("GITHUB_OUTPUT", &fixture.output)
         .env("GITHUB_STEP_SUMMARY", &fixture.summary)
         .env("REPORT_DIR", &report_dir)
@@ -665,6 +669,8 @@ fn presentation_describes_partial_results_without_overclaiming() {
         .current_dir(&fixture.checkout)
         .env("ALLOWED_PATHS", "Cargo.toml")
         .env("AUTO_MERGE", "true")
+        .env("PUBLISH", "true")
+        .env("ROLLING_BRANCH_EXISTS", "false")
         .env("GITHUB_OUTPUT", &fixture.output)
         .env("GITHUB_STEP_SUMMARY", &fixture.summary)
         .env("REPORT_DIR", &report_dir)
@@ -739,6 +745,8 @@ fn presentation_keeps_no_change_states_truthful() {
             .current_dir(&fixture.checkout)
             .env("ALLOWED_PATHS", "Cargo.toml")
             .env("AUTO_MERGE", "false")
+            .env("PUBLISH", "true")
+            .env("ROLLING_BRANCH_EXISTS", "false")
             .env("GITHUB_OUTPUT", &fixture.output)
             .env("GITHUB_STEP_SUMMARY", &fixture.summary)
             .env("REPORT_DIR", &report_dir)
@@ -909,6 +917,8 @@ fn security_classifier_applies_the_compatibility_guard_to_clean_fixes() {
             .current_dir(&fixture.checkout)
             .env("ALLOWED_PATHS", "Cargo.toml")
             .env("AUTO_MERGE", "true")
+            .env("PUBLISH", "true")
+            .env("ROLLING_BRANCH_EXISTS", "false")
             .env("GITHUB_OUTPUT", &fixture.output)
             .env("GITHUB_STEP_SUMMARY", &fixture.summary)
             .env("REPORT_DIR", &report_dir)
@@ -970,4 +980,171 @@ fn security_publisher_revokes_stale_auto_merge_before_pushing_a_breaking_fix() {
         &["show", &format!("refs/remotes/origin/{BRANCH}:Cargo.toml")],
     );
     assert!(String::from_utf8(updated.stdout).unwrap().contains("2.0.0"));
+}
+
+fn classify_publication(
+    changed: bool,
+    residual: u32,
+    publish: bool,
+    rolling_branch_exists: bool,
+) -> (String, String) {
+    let fixture = Fixture::new();
+    if changed {
+        fixture.stage_change("1.0.1");
+    }
+    let report_dir = fixture.state.join("reports");
+    fs::create_dir(&report_dir).unwrap();
+    fs::write(
+        report_dir.join("pre-fix.json"),
+        r#"{"summary":{"packages_checked":9,"vulnerabilities":0},"vulnerabilities":[],"fixes":[]}"#,
+    )
+    .unwrap();
+    fs::write(
+        report_dir.join("post-fix.json"),
+        format!(r#"{{"summary":{{"vulnerabilities":{residual}}},"vulnerabilities":[]}}"#),
+    )
+    .unwrap();
+    let output = isolated::command("bash")
+        .arg("-c")
+        .arg(workflow_script("Classify the validated result"))
+        .current_dir(&fixture.checkout)
+        .env("ALLOWED_PATHS", "Cargo.toml")
+        .env("AUTO_MERGE", "false")
+        .env("PUBLISH", publish.to_string())
+        .env("ROLLING_BRANCH_EXISTS", rolling_branch_exists.to_string())
+        .env("GITHUB_OUTPUT", &fixture.output)
+        .env("GITHUB_STEP_SUMMARY", &fixture.summary)
+        .env("REPORT_DIR", &report_dir)
+        .output()
+        .expect("classifier script starts");
+    assert!(
+        output.status.success(),
+        "classifier failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let outputs = fs::read_to_string(&fixture.output).unwrap();
+    let value = |key: &str| {
+        outputs
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{key}=")))
+            .unwrap_or_else(|| panic!("classifier reports {key}:\n{outputs}"))
+            .to_string()
+    };
+    (value("disposition"), value("publication-required"))
+}
+
+#[test]
+fn publication_is_required_only_when_the_publisher_has_work() {
+    for (changed, residual, publish, branch, disposition, required) in [
+        (false, 0, true, false, "clean_no_change", "false"),
+        (false, 0, true, true, "clean_no_change", "true"),
+        (false, 0, false, true, "clean_no_change", "false"),
+        (true, 0, true, false, "clean_changed", "true"),
+        (true, 0, false, false, "clean_changed", "false"),
+        (true, 1, true, false, "partial_changed", "true"),
+        (false, 1, true, true, "residual_no_change", "false"),
+    ] {
+        assert_eq!(
+            classify_publication(changed, residual, publish, branch),
+            (disposition.to_string(), required.to_string()),
+            "changed={changed} residual={residual} publish={publish} branch={branch}"
+        );
+    }
+}
+
+#[test]
+fn rolling_branch_detection_reads_the_remote_branch() {
+    let detect = |fixture: &Fixture| {
+        fs::write(&fixture.output, "").unwrap();
+        // Same refspec as the workflow's full-history checkout.
+        git(
+            &fixture.checkout,
+            &[
+                "fetch",
+                "--prune",
+                "origin",
+                "+refs/heads/*:refs/remotes/origin/*",
+            ],
+        );
+        let output = isolated::command("bash")
+            .arg("-c")
+            .arg(workflow_script("Detect an existing rolling branch"))
+            .current_dir(&fixture.checkout)
+            .env("BRANCH", BRANCH)
+            .env("GITHUB_OUTPUT", &fixture.output)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        fs::read_to_string(&fixture.output).unwrap()
+    };
+    let fixture = Fixture::new();
+    assert_eq!(detect(&fixture), "branch-exists=false\n");
+    git(
+        &fixture.checkout,
+        &["push", "origin", &format!("main:refs/heads/{BRANCH}")],
+    );
+    assert_eq!(detect(&fixture), "branch-exists=true\n");
+
+    let detection = WORKFLOW.find("Detect an existing rolling branch").unwrap();
+    let repository_code = WORKFLOW.find("- name: Prepare repository tooling").unwrap();
+    assert!(detection < repository_code);
+}
+
+fn run_enforce(disposition: &str, required: &str, generate: &str, publish: &str) -> Output {
+    isolated::command("bash")
+        .arg("-c")
+        .arg(workflow_script("Enforce safe completion"))
+        .env("DISPOSITION", disposition)
+        .env("GENERATE_RESULT", generate)
+        .env("PUBLICATION_REQUIRED", required)
+        .env("PUBLISH_RESULT", publish)
+        .env("SHOULD_RUN", "true")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn enforcement_accepts_a_skipped_publisher_only_when_it_had_no_work() {
+    for (disposition, required, generate, publish, succeeds) in [
+        ("clean_no_change", "false", "success", "skipped", true),
+        ("clean_no_change", "true", "success", "skipped", false),
+        ("clean_no_change", "true", "success", "failure", false),
+        ("clean_changed", "true", "success", "success", true),
+        ("clean_changed", "true", "success", "skipped", false),
+        ("partial_changed", "true", "success", "success", false),
+        ("residual_no_change", "false", "success", "skipped", false),
+        ("", "", "failure", "skipped", false),
+    ] {
+        let output = run_enforce(disposition, required, generate, publish);
+        assert_eq!(
+            output.status.success(),
+            succeeds,
+            "{disposition} required={required} generate={generate} publish={publish}: {output:?}"
+        );
+    }
+}
+
+fn workflow_step(name: &str) -> &'static str {
+    let step = WORKFLOW
+        .split_once(&format!("      - name: {name}\n"))
+        .unwrap_or_else(|| panic!("workflow has the {name} step"))
+        .1;
+    let end = step
+        .find("\n\n")
+        .expect("a blank line separates workflow steps");
+    &step[..end]
+}
+
+#[test]
+fn only_the_publisher_handoff_depends_on_the_artifact_store() {
+    let handoff = workflow_step("Hand the validated proposal to the publisher");
+    assert!(handoff.contains("if: steps.classify.outputs.publication-required == 'true'"));
+    assert!(handoff.contains("if-no-files-found: error"));
+    assert!(!handoff.contains("continue-on-error"));
+
+    let evidence = workflow_step("Retain remediation evidence");
+    assert!(evidence.contains("continue-on-error: true"));
+    assert!(evidence.contains("steps.classify.outputs.publication-required != 'true'"));
+    assert!(evidence.contains("steps.classify.outputs.disposition != 'clean_no_change'"));
+    assert!(WORKFLOW.contains("needs.generate.outputs.publication-required == 'true'"));
 }
