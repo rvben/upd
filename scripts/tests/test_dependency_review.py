@@ -857,6 +857,14 @@ class ReviewPolicy(unittest.TestCase):
         ns['review'](self.repo, 7, merging_api, self.download)
         self.assertEqual(self.dismissals, [])
 
+    def test_callers_choose_the_review_runner(self):
+        workflow = WORKFLOW.read_text()
+        inputs = workflow.split('\npermissions:', 1)[0]
+        runner = inputs.split('      runner:\n', 1)[1]
+        self.assertIn('default: ubuntu-24.04', runner)
+        routes = [line.strip() for line in workflow.splitlines() if line.strip().startswith('runs-on:')]
+        self.assertEqual(routes, ['runs-on: ${{ inputs.runner }}'])
+
     def test_another_author_is_not_approved(self):
         self.pr['user']['id'] = 1
         self.review()

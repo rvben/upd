@@ -683,6 +683,11 @@ jobs:
         Cargo.lock
 ```
 
+The review job runs on `ubuntu-24.04`. Set `runner` to use another Linux runner
+that provides `gh` and Python 3.11 or later. Its token can approve pull requests,
+so a self-hosted runner must be a fresh VM for each job, without reusable
+workspaces or host credentials.
+
 The updater caller must be `.github/workflows/dependencies.yml`, named
 `Dependency health`, with the reusable dependency-health job named `update`.
 Its `auto-merge` input must be enabled. The reviewer accepts the initial guarded

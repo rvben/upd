@@ -11,6 +11,10 @@ on:
         description: Numeric GitHub identity of the isolated publisher App bot
         required: true
         type: number
+      runner:
+        description: Isolated Linux runner with gh and Python 3.11 or later; self-hosted runners require disposable guests
+        type: string
+        default: ubuntu-24.04
 
 permissions:
   actions: read
@@ -25,7 +29,7 @@ concurrency:
 jobs:
   review:
     if: github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 5
     steps:
       # No checkout, repository code, or dependency install runs with this token.
