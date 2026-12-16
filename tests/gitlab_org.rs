@@ -1761,6 +1761,11 @@ case "$scenario" in
     exit 0
     ;;
   go)
+    case " $* " in
+      *" --exclude-lang "*go*)
+        echo '{"command":"update","mode":"applied","files":[],"summary":{"files_scanned":0,"files_with_changes":0,"updates_total":0,"updates_major":0,"updates_minor":0,"updates_patch":0,"pinned":0,"ignored":0,"errors":0,"warnings":0}}'
+        exit 0 ;;
+    esac
     file=go.mod
     printf 'module example.test/app\n\nrequire example.test/example v%s\n' "$version" > go.mod
     ;;
@@ -1770,6 +1775,12 @@ case "$scenario" in
       manifest=1.2.0
     fi
     printf '[project]\nname = "app"\nversion = "0.1.0"\ndependencies = ["example==%s"]\n' "$manifest" > pyproject.toml
+    case "$scenario $*" in
+      "uv+go "*" --exclude-lang "*go*) ;;
+      "uv+go "*)
+        mkdir -p service
+        printf 'module example.test/app\n\nrequire example.test/example v%s\n' "$version" > service/go.mod ;;
+    esac
     if [ "$locking" = 1 ]; then
       cat > uv.lock <<LOCK
 version = 1
@@ -2623,6 +2634,71 @@ async fn prepare_refuses_a_lockfile_lock_mode_cannot_check() {
     assert!(!org.job_dir(92, "ordinary").join("work.json").exists());
     assert_eq!(org.file_on(92, BRANCH, "go.mod"), None);
     assert!(org.created_merge_request(92).await.is_none());
+}
+
+/// Go's lockfile is one lock mode cannot check, so the Go updates wait while
+/// the Python ones go out, and the merge request says which is which.
+#[tokio::test]
+async fn an_unsupported_lockfile_holds_back_only_its_own_ecosystem() {
+    const GO_MOD: &str = "module example.test/app\n\nrequire example.test/example v1.0.0\n";
+    const GO_SUM: &str = "example.test/example v1.0.0 h1:AAAA=\n";
+    let (mut org, toolbox) = Org::locking().await;
+    org.project(
+        94,
+        "acme/mixed",
+        &[
+            Entry::File(".updrc.toml", LOCK_OPTED_IN),
+            Entry::File("scenario.txt", "uv+go"),
+            Entry::File("pyproject.toml", PYPROJECT),
+            Entry::File("uv.lock", UV_LOCK),
+            Entry::File("service/go.mod", GO_MOD),
+            Entry::File("service/go.sum", GO_SUM),
+        ],
+    );
+    org.serve().await;
+    let left_out = json!([{"ecosystem": "go", "lockfiles": ["service/go.sum"]}]);
+
+    let (code, report, stderr) = org.prepare(94, "ordinary");
+    assert_eq!(code, 0, "{report:#}\n{stderr}");
+    assert_eq!(report["step"], "locking", "{report:#}");
+    assert_eq!(report["lockfiles"], json!(["uv.lock"]), "{report:#}");
+    assert_eq!(report["left_out"], left_out, "{report:#}");
+    assert!(
+        stderr.contains(
+            "warning: lock mode does not support service/go.sum yet; leaving out every go update and security fix"
+        ),
+        "{stderr}"
+    );
+
+    let (code, report, stderr) =
+        org.lock_worker(94, "ordinary", &[&toolbox.lock_tools, &toolbox.base]);
+    assert_eq!(code, 0, "{report:#}\n{stderr}");
+    let calls = org.calls("acme/mixed");
+    assert!(
+        calls
+            .last()
+            .is_some_and(|call| call.contains("--exclude-lang nix,go")),
+        "the lock job ran without the exclusion: {calls:#?}"
+    );
+
+    let (code, report, stderr) = org.publish(94, "ordinary");
+    assert_eq!(code, 0, "{report:#}\n{stderr}");
+    assert_eq!(report["left_out"], left_out, "{report:#}");
+    assert_eq!(
+        org.file_on(94, BRANCH, "service/go.mod").as_deref(),
+        Some(GO_MOD)
+    );
+    assert!(
+        org.file_on(94, BRANCH, "pyproject.toml")
+            .is_some_and(|manifest| manifest.contains("example==1.1.0"))
+    );
+    let merge_request = org.created_merge_request(94).await.expect("created");
+    let description = merge_request["description"].as_str().unwrap();
+    assert!(
+        description.contains("**Not covered: <code>go</code>.**")
+            && description.contains("<code>service/go.sum</code>"),
+        "{description}"
+    );
 }
 
 #[tokio::test]

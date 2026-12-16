@@ -345,6 +345,7 @@ impl OrgSettings {
             major_branch: self.major_branch.clone(),
             major_commit_message: self.major_commit_message.clone(),
             lane: Lane::Ordinary,
+            left_out: Vec::new(),
         }
     }
 }

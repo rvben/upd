@@ -15,7 +15,7 @@
 
 use std::cmp::Ordering;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod security;
@@ -80,6 +80,17 @@ pub enum Base<'a> {
     Behind(&'a str),
 }
 
+/// An ecosystem a run leaves as it found it, because lock mode cannot
+/// regenerate its lockfiles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeftOut {
+    /// The `--lang` name of the ecosystem.
+    pub ecosystem: String,
+    /// Its lockfiles an update would have left stale, by repository path.
+    pub lockfiles: Vec<String>,
+}
+
 /// Job facts the presentation needs beyond the report itself.
 #[derive(Debug, Clone)]
 pub struct Context<'a> {
@@ -97,6 +108,8 @@ pub struct Context<'a> {
     pub changed_paths: &'a [String],
     /// What the security step changed, when it ran.
     pub security: Option<&'a Security>,
+    /// Ecosystems neither updated nor given security fixes.
+    pub left_out: &'a [LeftOut],
     pub base: Base<'a>,
 }
 
@@ -220,6 +233,9 @@ pub struct Presentation {
     /// Absent when security remediation did not run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub security: Option<Security>,
+    /// Ecosystems neither updated nor given security fixes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<LeftOut>,
     /// The default-branch commit the proposal is built on; absent when that
     /// is the branch's current head.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -335,6 +351,18 @@ impl Presentation {
             title: String::new(),
             major_lane,
             security,
+            left_out: context
+                .left_out
+                .iter()
+                .map(|left| LeftOut {
+                    ecosystem: clean_str(&left.ecosystem, 32),
+                    lockfiles: left
+                        .lockfiles
+                        .iter()
+                        .map(|path| clean_str(path, 160))
+                        .collect(),
+                })
+                .collect(),
             built_from: match context.base {
                 Base::Latest => None,
                 Base::Behind(commit) => Some(clean_str(commit, 64)),
@@ -553,9 +581,10 @@ impl Presentation {
         .collect::<Vec<_>>()
         .join("\n\n");
         format!(
-            "{BRAND}\n\n{}{}\n\n{}\n\n{changes}\n\n{}{}{}{}\n\n{}\n\n> {} The project pipeline remains the final merge boundary.\n\n---\nPrepared by [upd](https://github.com/rvben/upd).",
+            "{BRAND}\n\n{}{}{}\n\n{}\n\n{changes}\n\n{}{}{}{}\n\n{}\n\n> {} The project pipeline remains the final merge boundary.\n\n---\nPrepared by [upd](https://github.com/rvben/upd).",
             self.header(),
             self.never_merged_notice(),
+            self.left_out_notice(),
             self.facts(),
             self.confidence(),
             self.held(),
@@ -566,6 +595,31 @@ impl Presentation {
             self.evidence(),
             self.base_note(),
         )
+    }
+
+    /// Names each ecosystem the merge request does not cover, so a reviewer
+    /// does not read its silence as "up to date".
+    fn left_out_notice(&self) -> String {
+        self.left_out
+            .iter()
+            .map(|left| {
+                let shown = left
+                    .lockfiles
+                    .iter()
+                    .take(3)
+                    .map(|path| code(path))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let more = match left.lockfiles.len().saturating_sub(3) {
+                    0 => String::new(),
+                    more => format!(" and {more} more"),
+                };
+                format!(
+                    "\n\n> **Not covered: {}.** upd has updates for it, but lock mode cannot regenerate {shown}{more}. Its updates and security fixes are not part of this merge request.",
+                    code(&left.ecosystem),
+                )
+            })
+            .collect()
     }
 
     /// Which default-branch commit the proposal is built on.
@@ -1178,8 +1232,9 @@ impl Presentation {
             _ => String::new(),
         };
         format!(
-            "{BRAND}\n\n{header}{}\n\n{security}- Major-version jumps: {}\n- Normalized specifiers: {}\n- Saved for a deliberate upgrade: {}{major_lane}\n- Needs attention: {}\n- Validation: {validation}\n\nThe detailed presentation exceeded the configured body budget, so complete decisions and evidence are retained in the pipeline artifact.\n\n> Review the project pipeline before merging.",
+            "{BRAND}\n\n{header}{}{}\n\n{security}- Major-version jumps: {}\n- Normalized specifiers: {}\n- Saved for a deliberate upgrade: {}{major_lane}\n- Needs attention: {}\n- Validation: {validation}\n\nThe detailed presentation exceeded the configured body budget, so complete decisions and evidence are retained in the pipeline artifact.\n\n> Review the project pipeline before merging.",
             self.never_merged_notice(),
+            self.left_out_notice(),
             counts.updates_major,
             counts.normalized,
             counts.policy_holds,
@@ -1889,6 +1944,7 @@ mod tests {
             changed_paths: &[],
             lane: Lane::Ordinary,
             security: None,
+            left_out: &[],
             base: Base::Latest,
         };
         let report = json!({"files": ["dependency.txt"], "summary": {}});
@@ -1909,6 +1965,7 @@ mod tests {
             changed_paths: &[],
             lane: Lane::Ordinary,
             security: None,
+            left_out: &[],
             base: Base::Latest,
         };
         let report = json!({"files": "none", "summary": {"warnings": 2}});
@@ -1971,6 +2028,7 @@ mod tests {
             changed_paths: &["package.json".to_string()],
             lane: Lane::Ordinary,
             security: Some(&security),
+            left_out: &[],
             base: Base::Latest,
         };
         Presentation::from_report(&json!({"files": files, "summary": {}}), &context).unwrap()
@@ -2089,6 +2147,7 @@ mod tests {
             changed_paths: &["dependency.txt".to_string()],
             lane: Lane::Ordinary,
             security: Some(&security),
+            left_out: &[],
             base: Base::Latest,
         };
         let files = json!([{"path": "dependency.txt", "updates": [

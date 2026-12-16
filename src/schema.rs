@@ -463,7 +463,7 @@ fn build_schema() -> Value {
             },
             {
                 "name": "gitlab org prepare",
-                "description": "Lock mode, first of three jobs for one project lane: the job that holds the token. Opens the project as gitlab org run does (the project must be in UPD_GROUP and opted in), then applies the security fixes and the update to manifests only. The lane is finished here, as gitlab org run would, unless both UPD_LOCK=true and the project's [automation] lock = true allow relocking and a lockfile needs it; then the lockfile kinds are checked (uv.lock, package-lock.json, npm-shrinkwrap.json and Cargo.lock are supported; any other is refused and nothing is published), and the lock job's work (the base commit as a Git bundle, the planned manifest edits and the settings, sealed with the token for CI_PIPELINE_ID) is written into --dir. Nothing is pushed until gitlab org publish. Configured as gitlab org run is, plus CI_PIPELINE_ID. Progress goes to stderr",
+                "description": "Lock mode, first of three jobs for one project lane: the job that holds the token. Opens the project as gitlab org run does (the project must be in UPD_GROUP and opted in), then applies the security fixes and the update to manifests only. The lane is finished here, as gitlab org run would, unless both UPD_LOCK=true and the project's [automation] lock = true allow relocking and a lockfile needs it; then the lockfile kinds are checked (uv.lock, package-lock.json, npm-shrinkwrap.json and Cargo.lock are supported; an ecosystem with an update or fix that needs any other is left out whole, security fixes included, with a warning, the rest is prepared again without it, and left_out names it; a project with nothing else to look at is refused and nothing is published), and the lock job's work (the base commit as a Git bundle, the planned manifest edits and the settings, sealed with the token for CI_PIPELINE_ID) is written into --dir. Nothing is pushed until gitlab org publish. Configured as gitlab org run is, plus CI_PIPELINE_ID. Progress goes to stderr",
                 "effects": "non_idempotent",
                 "mutating": true,
                 "cardinality": "single",
@@ -478,6 +478,7 @@ fn build_schema() -> Value {
                     {"name": "path", "type": "string", "description": "The project's full path"},
                     {"name": "lane", "type": "string", "description": "ordinary or major"},
                     {"name": "branch", "type": "string", "description": "The lane's rolling automation branch"},
+                    {"name": "left_out", "type": "array", "items": {"type": "object"}, "description": "Present only when the lane leaves an ecosystem alone because lock mode cannot regenerate its lockfiles: ecosystem (its --lang name) and lockfiles (the paths an update would have left stale)"},
                     {"name": "step", "type": "string", "description": "stopped (the project has not opted in, or its opt-in cannot be read; see state), lane_off (the major lane is not enabled for this project), finished (the lane published, closed or paused; see result), or locking (prepare handed lockfiles to the lock job)"},
                     {"name": "state", "type": "string", "description": "stopped only: not_opted_in (with reason) or config_invalid (with config and message; the command exits 2)"},
                     {"name": "reason", "type": "string", "description": "not_opted_in only: why the project does not count as opted in"},
@@ -503,6 +504,7 @@ fn build_schema() -> Value {
                     {"name": "path", "type": "string", "description": "The project's full path"},
                     {"name": "lane", "type": "string", "description": "ordinary or major"},
                     {"name": "branch", "type": "string", "description": "The lane's rolling automation branch"},
+                    {"name": "left_out", "type": "array", "items": {"type": "object"}, "description": "Present only when the lane leaves an ecosystem alone because lock mode cannot regenerate its lockfiles: ecosystem (its --lang name) and lockfiles (the paths an update would have left stale)"},
                     {"name": "step", "type": "string", "description": "locked (the lock job regenerated the lockfiles), or nothing_to_do (prepare already finished the lane)"},
                     {"name": "tools", "type": "object", "description": "locked only: each lock tool used, with the version it reported (null when it reported none)"}
                 ],
@@ -526,6 +528,7 @@ fn build_schema() -> Value {
                     {"name": "path", "type": "string", "description": "The project's full path"},
                     {"name": "lane", "type": "string", "description": "ordinary or major"},
                     {"name": "branch", "type": "string", "description": "The lane's rolling automation branch"},
+                    {"name": "left_out", "type": "array", "items": {"type": "object"}, "description": "Present only when the lane leaves an ecosystem alone because lock mode cannot regenerate its lockfiles: ecosystem (its --lang name) and lockfiles (the paths an update would have left stale)"},
                     {"name": "step", "type": "string", "description": "finished (the lane published, closed or paused; see result), or nothing_to_do (prepare already finished the lane)"},
                     {"name": "result", "type": "object", "description": "finished only: the gitlab run result without command and branch, and security when the security step ran"}
                 ],
@@ -946,6 +949,10 @@ mod tests {
                     path: "acme/a".to_string(),
                     lane: Lane::Ordinary,
                     branch: "upd/update".to_string(),
+                    left_out: vec![crate::gitlab::present::LeftOut {
+                        ecosystem: "go".to_string(),
+                        lockfiles: vec!["go.sum".to_string()],
+                    }],
                     step,
                 };
                 written.extend(report.to_json().as_object().unwrap().keys().cloned());

@@ -13,7 +13,7 @@ use colored::Colorize;
 use crate::lockgate::{
     GateReport, GateStatus, RefreshGate, ReleaseAgeGate, condense, native, run_query, uv,
 };
-use crate::updater::specifier_floor;
+use crate::updater::{Lang, specifier_floor};
 
 /// The outcome of attempting to regenerate a single lockfile.
 #[derive(Debug)]
@@ -228,6 +228,25 @@ impl LockfileType {
                 "terraform",
                 vec!["providers".to_string(), "lock".to_string()],
             ),
+        }
+    }
+
+    /// The ecosystem whose manifests this lockfile resolves.
+    pub fn lang(&self) -> Lang {
+        match self {
+            LockfileType::PoetryLock | LockfileType::UvLock => Lang::Python,
+            LockfileType::PackageLockJson
+            | LockfileType::NpmShrinkwrap
+            | LockfileType::YarnLock
+            | LockfileType::PnpmLock
+            | LockfileType::BunLock
+            | LockfileType::BunLockb => Lang::Node,
+            LockfileType::DenoLock => Lang::Deno,
+            LockfileType::CargoLock => Lang::Rust,
+            LockfileType::GoSum => Lang::Go,
+            LockfileType::GemfileLock => Lang::Ruby,
+            LockfileType::PackagesLockJson => Lang::DotNet,
+            LockfileType::TerraformLock => Lang::Terraform,
         }
     }
 

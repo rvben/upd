@@ -658,6 +658,15 @@ are `uv.lock`, `package-lock.json`, `npm-shrinkwrap.json` and `Cargo.lock`.
 npm runs with `--ignore-scripts`; uv refuses to build source distributions
 unless the project also sets `lock_build = true`.
 
+When an update or security fix needs any other lockfile regenerated, such as
+`go.sum`, upd leaves that lockfile's whole ecosystem out of the run, its
+security fixes included, and publishes the rest. The whole ecosystem waits even
+where the project also has a supported lockfile for it: a `poetry.lock` that
+needs regenerating holds back the project's `uv.lock` too. The `prepare` log
+carries a warning, its report lists the ecosystem under `left_out`, and the
+merge request names it and its lockfiles. A project where upd finds nothing
+else to look at is refused instead, and nothing is published for it.
+
 ```yaml
 include:
   - remote: "https://raw.githubusercontent.com/rvben/upd/<FULL_COMMIT_SHA>/ci/gitlab-organization-update.yml"

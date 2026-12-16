@@ -31,7 +31,7 @@ use super::api::{Client, JobClient};
 use super::git::{self, Git};
 use super::org::{self, Consented, OrgSettings, Project, State};
 use super::patch;
-use super::present::{Base, Security};
+use super::present::{Base, LeftOut, Security};
 use super::run::{self, Build, Lane, Log, Outcome, Proposal, Reports, Session, Settings};
 use crate::lockfile::{self, LockfileType, ToolProbe};
 
@@ -95,7 +95,9 @@ struct Plan {
     config_content: Option<String>,
     paths: Vec<String>,
     langs: String,
+    /// Includes every ecosystem in `left_out`.
     exclude_langs: String,
+    left_out: Vec<LeftOut>,
     min_age_floor: String,
     max_bump: String,
     /// The ordinary lane's consents; the major lane derives its own.
@@ -128,6 +130,9 @@ pub struct StepReport {
     pub path: String,
     pub lane: Lane,
     pub branch: String,
+    /// Ecosystems the lane leaves alone because lock mode cannot regenerate
+    /// their lockfiles.
+    pub left_out: Vec<LeftOut>,
     pub step: Step,
 }
 
@@ -208,6 +213,9 @@ impl StepReport {
             "branch": self.branch,
             "step": self.step_name(),
         });
+        if !self.left_out.is_empty() {
+            value["left_out"] = json!(self.left_out);
+        }
         match &self.step {
             Step::Stopped(Stop::NotOptedIn(reason)) => {
                 value["state"] = json!("not_opted_in");
@@ -265,7 +273,17 @@ impl StepReport {
             Lane::Ordinary => "",
             Lane::Major => " (major lane)",
         };
-        format!("{}{lane}: {detail}", self.path)
+        let left_out = match self.left_out.as_slice() {
+            [] => String::new(),
+            left => format!(
+                " (left out: {})",
+                left.iter()
+                    .map(|left| left.ecosystem.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
+        format!("{}{lane}: {detail}{left_out}", self.path)
     }
 
     /// Whether the step needs someone's attention: the project's opt-in
@@ -305,6 +323,7 @@ pub async fn prepare(
             Lane::Ordinary => settings.branch.clone(),
             Lane::Major => settings.major_branch.clone(),
         },
+        left_out: Vec::new(),
         step: Step::NothingToDo,
     };
     let finish = |report: &mut StepReport, step: Step| -> Result<(), Error> {
@@ -326,8 +345,8 @@ pub async fn prepare(
         checkout: _checkout,
         ..
     } = consented;
-    let ordinary = session.settings.clone();
-    let session = match lane {
+    let mut ordinary = session.settings.clone();
+    let mut session = match lane {
         Lane::Ordinary => session,
         Lane::Major => {
             let Some(major) = ordinary.major_lane() else {
@@ -349,23 +368,61 @@ pub async fn prepare(
         return Ok(report);
     }
 
-    let mut security = None;
-    let built = session.build(&mut security).await?;
-    keep_reports(&checkout, dir, "prepare", log);
-    let (presentation, changed) = match built {
-        Build::Done(outcome) => {
-            finish(
-                &mut report,
-                Step::Finished(proposal(outcome, security.as_ref())),
-            )?;
-            return Ok(report);
+    let (security, presentation, changed, lockfiles) = loop {
+        let mut security = None;
+        let built = session.build(&mut security).await?;
+        keep_reports(&checkout, dir, "prepare", log);
+        let (presentation, changed, scanned_nothing) = match built {
+            Build::Done(outcome) => {
+                finish(
+                    &mut report,
+                    Step::Finished(proposal(outcome, security.as_ref())),
+                )?;
+                return Ok(report);
+            }
+            Build::Ready {
+                presentation,
+                changed,
+                scanned_nothing,
+            } => (presentation, changed, scanned_nothing),
+        };
+        let lockfiles = lockfiles_to_refresh(&session.git, &checkout, security.as_ref()).await?;
+        let unsupported = unsupported_lockfiles(&lockfiles);
+        // A second build that still needs one of these lockfiles, or that had
+        // no other ecosystem to look at, leaves nothing to propose.
+        if !report.left_out.is_empty() && (scanned_nothing || !unsupported.is_empty()) {
+            let names: BTreeSet<&str> = report
+                .left_out
+                .iter()
+                .chain(&unsupported)
+                .flat_map(|left| &left.lockfiles)
+                .map(|path| path.rsplit('/').next().unwrap_or(path))
+                .collect();
+            return Err(Error::Refused(format!(
+                "lock mode does not support {} yet; nothing was published",
+                names.into_iter().collect::<Vec<_>>().join(", ")
+            )));
         }
-        Build::Ready {
-            presentation,
-            changed,
-        } => (presentation, changed),
+        if unsupported.is_empty() {
+            break (security, presentation, changed, lockfiles);
+        }
+        for left in &unsupported {
+            log.line(format_args!(
+                "warning: lock mode does not support {} yet; leaving out every {} update and security fix",
+                left.lockfiles.join(", "),
+                left.ecosystem
+            ));
+        }
+        for settings in [&mut ordinary, &mut session.settings] {
+            leave_out(settings, &unsupported);
+        }
+        report.left_out = unsupported;
+        session.git.run(["reset", "--quiet", "--hard"]).await?;
+        session
+            .git
+            .run(["clean", "--quiet", "--force", "-d"])
+            .await?;
     };
-    let lockfiles = lockfiles_to_refresh(&session.git, &checkout, security.as_ref()).await?;
     if lockfiles.is_empty() {
         let outcome = session.publish(presentation, changed).await?;
         finish(
@@ -373,17 +430,6 @@ pub async fn prepare(
             Step::Finished(proposal(outcome, security.as_ref())),
         )?;
         return Ok(report);
-    }
-    let unsupported: BTreeSet<&str> = lockfiles
-        .values()
-        .filter(|kind| !super::sources::is_checkable(**kind))
-        .map(|kind| kind.filename())
-        .collect();
-    if !unsupported.is_empty() {
-        return Err(Error::Refused(format!(
-            "lock mode does not support {} yet; nothing was published",
-            unsupported.into_iter().collect::<Vec<_>>().join(", ")
-        )));
     }
     let tools: BTreeSet<String> = lockfiles
         .values()
@@ -432,6 +478,7 @@ pub async fn prepare(
         paths: ordinary.paths.clone(),
         langs: ordinary.langs.clone(),
         exclude_langs: ordinary.exclude_langs.clone(),
+        left_out: ordinary.left_out.clone(),
         min_age_floor: ordinary.min_age_floor.clone(),
         max_bump: ordinary.max_bump.clone(),
         auto_merge: ordinary.auto_merge,
@@ -467,6 +514,11 @@ pub async fn lock_worker(dir: &Path, updater: PathBuf, log: &Log) -> Result<Step
         path: work.path.clone(),
         lane: work.lane,
         branch: work.branch.clone(),
+        left_out: work
+            .plan
+            .as_ref()
+            .map(|plan| plan.left_out.clone())
+            .unwrap_or_default(),
         step: Step::NothingToDo,
     };
     let Some(plan) = &work.plan else {
@@ -593,6 +645,11 @@ pub async fn publish(
         path: work.path.clone(),
         lane,
         branch: work.branch.clone(),
+        left_out: work
+            .plan
+            .as_ref()
+            .map(|plan| plan.left_out.clone())
+            .unwrap_or_default(),
         step: Step::NothingToDo,
     };
     let Some(plan) = work.plan else {
@@ -642,6 +699,7 @@ pub async fn publish(
     ordinary.paths = plan.paths.clone();
     ordinary.langs = plan.langs.clone();
     ordinary.exclude_langs = plan.exclude_langs.clone();
+    ordinary.left_out = plan.left_out.clone();
     ordinary.min_age_floor = plan.min_age_floor.clone();
     ordinary.max_bump = plan.max_bump.clone();
     ordinary.lock = true;
@@ -970,6 +1028,40 @@ async fn lockfiles_to_refresh(
     Ok(lockfiles)
 }
 
+/// The lockfiles among `lockfiles` that `publish` could not check, by the
+/// ecosystem whose manifests they resolve.
+fn unsupported_lockfiles(lockfiles: &BTreeMap<String, LockfileType>) -> Vec<LeftOut> {
+    let mut by_ecosystem: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for (path, kind) in lockfiles {
+        if !super::sources::is_checkable(*kind) {
+            by_ecosystem
+                .entry(kind.lang().cli_name())
+                .or_default()
+                .push(path.clone());
+        }
+    }
+    by_ecosystem
+        .into_iter()
+        .map(|(ecosystem, lockfiles)| LeftOut {
+            ecosystem: ecosystem.to_string(),
+            lockfiles,
+        })
+        .collect()
+}
+
+/// Excludes `left_out` from what `settings` update and secure. The whole
+/// ecosystem goes, since an update of its manifests would leave the
+/// lockfiles stale.
+fn leave_out(settings: &mut Settings, left_out: &[LeftOut]) {
+    for left in left_out {
+        if !settings.exclude_langs.is_empty() {
+            settings.exclude_langs.push(',');
+        }
+        settings.exclude_langs.push_str(&left.ecosystem);
+    }
+    settings.left_out = left_out.to_vec();
+}
+
 /// The lock job's settings: the plan's, with no token and nothing that
 /// talks to GitLab.
 fn worker_settings(work: &Work, plan: &Plan, checkout: PathBuf, updater: PathBuf) -> Settings {
@@ -1007,6 +1099,7 @@ fn worker_settings(work: &Work, plan: &Plan, checkout: PathBuf, updater: PathBuf
         major_branch: work.branch.clone(),
         major_commit_message: String::new(),
         lane: Lane::Ordinary,
+        left_out: plan.left_out.clone(),
     }
 }
 
