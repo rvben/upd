@@ -368,6 +368,13 @@ impl Registry for IndexChain<'_> {
         self.list_versions_for_cooldown(package, false).await
     }
 
+    fn publish_date_sources(&self, package: &str) -> Vec<String> {
+        self.links_for(package)
+            .into_iter()
+            .flat_map(|link| link.registry().publish_date_sources(package))
+            .collect()
+    }
+
     async fn list_versions_for_cooldown_query(
         &self,
         package: &str,

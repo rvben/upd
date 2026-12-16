@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use super::Error;
 use super::api::{Client, MergeRequest};
 use super::git::{self, Git, Push};
-use super::present::{self, Base, Presentation, Security, SecurityCounts};
+use super::present::{self, Base, LeftOut, Presentation, Security, SecurityCounts};
 
 /// Marks a merge request that automation has paused on, so the notice is
 /// added once.
@@ -72,6 +72,9 @@ pub struct Settings {
     pub major_commit_message: String,
     /// Which lane these settings drive.
     pub lane: Lane,
+    /// Ecosystems `exclude_langs` holds because lock mode cannot regenerate
+    /// their lockfiles, for the merge request to name.
+    pub left_out: Vec<LeftOut>,
 }
 
 /// The two merge requests a project can have.
@@ -160,6 +163,7 @@ impl Settings {
                 "chore(deps): update major dependencies with upd",
             ),
             lane: Lane::Ordinary,
+            left_out: Vec::new(),
         };
         if settings.project_id.contains('/') {
             return Err(Error::Input(
@@ -519,6 +523,8 @@ pub(super) enum Build {
         presentation: Box<Presentation>,
         /// Whether the staged tree differs from the default branch.
         changed: bool,
+        /// Whether the update report says it found no file to look at.
+        scanned_nothing: bool,
     },
 }
 
@@ -790,6 +796,7 @@ impl<'a> Session<'a> {
             Build::Ready {
                 presentation,
                 changed,
+                ..
             } => self.publish(presentation, changed).await?,
         };
         Ok(Proposal {
@@ -918,11 +925,13 @@ impl<'a> Session<'a> {
         )
         .await?;
         *security = applied.security;
+        let scanned_nothing = applied.reports.update["summary"]["files_scanned"] == 0;
 
         if !changed {
             return Ok(Build::Ready {
                 presentation: Box::new(presentation),
                 changed,
+                scanned_nothing,
             });
         }
 
@@ -949,6 +958,7 @@ impl<'a> Session<'a> {
         Ok(Build::Ready {
             presentation: Box::new(presentation),
             changed,
+            scanned_nothing,
         })
     }
 
@@ -1325,6 +1335,7 @@ pub(super) async fn stage_and_present(
             changed,
             changed_paths: &changed_paths,
             security,
+            left_out: &settings.left_out,
             base,
         },
     )?;

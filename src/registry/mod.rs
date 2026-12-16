@@ -48,14 +48,30 @@ pub(crate) use terraform::matches_terraform_constraint;
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use reqwest::header::HeaderMap;
-use reqwest::{Client, Method, Response};
+use reqwest::{Client, Method, RequestBuilder, Response};
 use std::time::Duration;
 
-/// Maximum number of retry attempts for failed HTTP requests
-const MAX_RETRIES: u32 = 3;
+/// How often a request is attempted, and how long to wait in between.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RetryPolicy {
+    /// Attempts in total, the first one included; at least one.
+    pub(crate) attempts: u32,
+    /// Wait before the first retry. It doubles with every further retry.
+    pub(crate) base_delay: Duration,
+}
 
-/// Base delay for exponential backoff (100ms, 200ms, 400ms)
-const BASE_DELAY_MS: u64 = 100;
+impl RetryPolicy {
+    /// For registry lookups, which a run makes by the hundred: three attempts,
+    /// waiting 100ms and 200ms.
+    pub(crate) const REGISTRY: Self = Self {
+        attempts: 3,
+        base_delay: Duration::from_millis(100),
+    };
+
+    fn delay(&self, attempt: u32) -> Duration {
+        self.base_delay.saturating_mul(1 << attempt)
+    }
+}
 
 /// Upper bound on how long a server-provided `Retry-After` value can make us
 /// wait. Registries are third parties; a misconfigured or hostile one could
@@ -93,55 +109,50 @@ pub(crate) async fn request_with_retry(
     url: &str,
     headers: Option<&HeaderMap>,
 ) -> anyhow::Result<Response> {
-    let mut last_error = None;
-
-    for attempt in 0..MAX_RETRIES {
-        let mut request = client.request(method.clone(), url);
-        if let Some(headers) = headers {
-            request = request.headers(headers.clone());
+    send_with_retry(RetryPolicy::REGISTRY, url, || {
+        let request = client.request(method.clone(), url);
+        match headers {
+            Some(headers) => request.headers(headers.clone()),
+            None => request,
         }
-        match request.send().await {
+    })
+    .await
+}
+
+/// Send the request `build` makes, again after a transport failure, a 5xx
+/// answer or a 429, as often as `policy` allows. The last answer is returned
+/// whatever its status. Only for requests that are safe to repeat; `url` names
+/// the request in errors.
+pub(crate) async fn send_with_retry(
+    policy: RetryPolicy,
+    url: &str,
+    build: impl Fn() -> RequestBuilder,
+) -> anyhow::Result<Response> {
+    let mut attempt = 0;
+    loop {
+        let last = attempt + 1 >= policy.attempts;
+        let delay = match build().send().await {
             Ok(response) => {
                 let status = response.status();
-
-                // Rate limiting is transient by definition, so it gets its own
-                // branch ahead of the general 4xx check below: honor a
-                // server-provided Retry-After when present, otherwise fall back
-                // to the same exponential backoff used for 5xx.
-                if status == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt < MAX_RETRIES - 1 {
-                    let delay = retry_after_delay(&response)
-                        .unwrap_or_else(|| Duration::from_millis(BASE_DELAY_MS * (1 << attempt)));
-                    tokio::time::sleep(delay).await;
-                    continue;
-                }
-
-                // Don't retry other client errors (4xx) - they won't succeed on retry
-                if status.is_client_error() || status.is_success() {
+                // Other client errors (4xx) won't succeed on retry. Rate
+                // limiting is transient by definition, so it is retried like a
+                // server error, after the wait the server asks for if it names
+                // one.
+                let rate_limited = status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+                if last || !(rate_limited || status.is_server_error()) {
                     return Ok(response);
                 }
-
-                // Retry server errors (5xx)
-                if status.is_server_error() && attempt < MAX_RETRIES - 1 {
-                    let delay = Duration::from_millis(BASE_DELAY_MS * (1 << attempt));
-                    tokio::time::sleep(delay).await;
-                    continue;
-                }
-
-                return Ok(response);
+                rate_limited
+                    .then(|| retry_after_delay(&response))
+                    .flatten()
+                    .unwrap_or_else(|| policy.delay(attempt))
             }
-            Err(e) => {
-                last_error = Some(e);
-
-                // Don't retry on the last attempt
-                if attempt < MAX_RETRIES - 1 {
-                    let delay = Duration::from_millis(BASE_DELAY_MS * (1 << attempt));
-                    tokio::time::sleep(delay).await;
-                }
-            }
-        }
+            Err(error) if last => return Err(crate::http::wrap_send_err(error, url)),
+            Err(_) => policy.delay(attempt),
+        };
+        tokio::time::sleep(delay).await;
+        attempt += 1;
     }
-
-    Err(crate::http::wrap_send_err(last_error.unwrap(), url))
 }
 
 /// Parse a `Retry-After` header's delta-seconds form into a bounded delay.
@@ -580,6 +591,14 @@ pub trait Registry: Send + Sync {
         }
     }
 
+    /// The URLs of the registries asked for the publish dates of `package`,
+    /// without credentials, so a report that dates are missing can say where.
+    /// Empty when the registry's name says it all. Decorators must forward
+    /// this method.
+    fn publish_date_sources(&self, _package: &str) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Publication metadata for the same query used to resolve the candidate.
     /// Multi-index registries must keep strict dates on the answering index.
     async fn list_versions_for_cooldown_query(
@@ -696,11 +715,11 @@ mod tests {
         let mock_server = MockServer::start().await;
 
         // Always return 500 - this test verifies that retries actually happen
-        // by checking that the endpoint is called MAX_RETRIES (3) times
+        // by checking that the endpoint is called three times
         Mock::given(method("GET"))
             .and(path("/flaky"))
             .respond_with(ResponseTemplate::new(500))
-            .expect(3) // MAX_RETRIES = 3, verifies retry behavior
+            .expect(3) // RetryPolicy::REGISTRY.attempts
             .mount(&mock_server)
             .await;
 
@@ -708,7 +727,7 @@ mod tests {
         let url = format!("{}/flaky", mock_server.uri());
 
         let response = get_with_retry(&client, &url).await.unwrap();
-        // After MAX_RETRIES exhausted, should return the 500 response
+        // After the last attempt, should return the 500 response
         assert_eq!(response.status().as_u16(), 500);
     }
 
@@ -781,13 +800,13 @@ mod tests {
     async fn test_get_with_retry_rate_limit_exhausts_retries() {
         let mock_server = MockServer::start().await;
 
-        // Always 429 - verifies the retry loop gives up after MAX_RETRIES
+        // Always 429 - verifies the retry loop gives up after the last attempt
         // rather than looping forever, and still surfaces the 429 to the
         // caller instead of turning it into a generic transport error.
         Mock::given(method("GET"))
             .and(path("/always-throttled"))
             .respond_with(ResponseTemplate::new(429))
-            .expect(3) // MAX_RETRIES = 3
+            .expect(3) // RetryPolicy::REGISTRY.attempts
             .mount(&mock_server)
             .await;
 

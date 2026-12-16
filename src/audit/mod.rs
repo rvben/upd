@@ -7,6 +7,7 @@ pub mod suppress;
 #[cfg(test)]
 mod concurrency_tests;
 
+use crate::registry::{RetryPolicy, get_with_retry, send_with_retry};
 use anyhow::Result;
 use futures::stream::{self, StreamExt};
 use reqwest::Client;
@@ -27,6 +28,14 @@ const MAX_CONCURRENT_REQUESTS: usize = 20;
 
 /// Bound package futures separately from their shared HTTP request budget.
 const MAX_CONCURRENT_PACKAGES: usize = 20;
+
+/// Retries for the batch query. One failed query leaves its whole batch
+/// unaudited, so it waits longer than a registry lookup does: 500ms, 1s, 2s
+/// and 4s, which outlasts a short outage.
+const BATCH_RETRY: RetryPolicy = RetryPolicy {
+    attempts: 5,
+    base_delay: Duration::from_millis(500),
+};
 
 /// Cap for how many bytes of a non-success OSV response body we surface in
 /// an error message. A proxy or CDN can return arbitrarily large HTML error
@@ -241,6 +250,7 @@ pub(crate) fn severity_sort_key(severity: Option<&str>) -> u8 {
 pub struct OsvClient {
     client: Client,
     base_url: String,
+    batch_retry: RetryPolicy,
     detail_permits: tokio::sync::Semaphore,
 }
 
@@ -260,8 +270,16 @@ impl OsvClient {
             .build()
             .expect("Failed to create HTTP client. This usually indicates a TLS/SSL configuration issue on your system."),
             base_url,
+            batch_retry: BATCH_RETRY,
             detail_permits: tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS),
         }
+    }
+
+    /// Keep the batch query's attempts but not its waits.
+    #[cfg(test)]
+    fn without_retry_delay(mut self) -> Self {
+        self.batch_retry.base_delay = Duration::from_millis(1);
+        self
     }
 
     /// Check a batch of packages for vulnerabilities
@@ -357,9 +375,8 @@ impl OsvClient {
                 Err(e) => {
                     let pkg_names: Vec<&str> = chunk.iter().map(|p| p.name.as_str()).collect();
                     result.errors.push(format!(
-                        "Batch query failed for [{}]: {}",
-                        pkg_names.join(", "),
-                        e
+                        "Batch query failed for [{}]: {e:#}",
+                        pkg_names.join(", ")
                     ));
                 }
             }
@@ -387,13 +404,10 @@ impl OsvClient {
         let request = OsvBatchRequest { queries };
 
         let url = format!("{}/querybatch", self.base_url);
-        let mut response = self
-            .client
-            .post(&url)
-            .json(&request)
-            .send()
-            .await
-            .map_err(|e| crate::http::wrap_send_err(e, &url))?;
+        let mut response = send_with_retry(self.batch_retry, &url, || {
+            self.client.post(&url).json(&request)
+        })
+        .await?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -474,12 +488,7 @@ impl OsvClient {
     async fn fetch_vuln_by_id(&self, id: &str, package: &Package) -> Result<Vulnerability> {
         let _permit = self.detail_permits.acquire().await?;
         let url = format!("{}/vulns/{}", self.base_url, id);
-        let response = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| crate::http::wrap_send_err(e, &url))?;
+        let response = get_with_retry(&self.client, &url).await?;
 
         if !response.status().is_success() {
             anyhow::bail!(
@@ -1257,7 +1266,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = OsvClient::with_base_url(server.uri());
+        let client = OsvClient::with_base_url(server.uri()).without_retry_delay();
         let pkgs = vec![
             Package {
                 name: "requests".into(),
@@ -1310,37 +1319,38 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
+        // The query is retried, so every connection gets the same answer and
+        // is kept open without further bytes until the test aborts the task.
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-
-            // Drain the request until we see the empty header line.
-            let mut buf = [0u8; 4096];
+            let mut open = Vec::new();
             loop {
-                let n = match stream.read(&mut buf).await {
-                    Ok(n) if n > 0 => n,
-                    _ => return,
-                };
-                if buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
-                    break;
+                let (mut stream, _) = listener.accept().await.unwrap();
+
+                // Drain the request until we see the empty header line.
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = match stream.read(&mut buf).await {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
+                    if buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
                 }
+
+                // Headers promise 1 MB; we send only 2 KiB then stall.
+                let head = b"HTTP/1.1 503 Service Unavailable\r\n\
+                             Content-Type: text/plain\r\n\
+                             Content-Length: 1000000\r\n\
+                             Connection: close\r\n\r\n";
+                let _ = stream.write_all(head).await;
+                let _ = stream.write_all(&vec![b'x'; 2048]).await;
+                let _ = stream.flush().await;
+                open.push(stream);
             }
-
-            // Headers promise 1 MB; we send only 2 KiB then stall.
-            let head = b"HTTP/1.1 503 Service Unavailable\r\n\
-                         Content-Type: text/plain\r\n\
-                         Content-Length: 1000000\r\n\
-                         Connection: close\r\n\r\n";
-            let _ = stream.write_all(head).await;
-            let _ = stream.write_all(&vec![b'x'; 2048]).await;
-            let _ = stream.flush().await;
-
-            // Park the task so the connection stays open without further
-            // bytes. The test will abort the handle after the client
-            // returns.
-            std::future::pending::<()>().await;
         });
 
-        let client = OsvClient::with_base_url(format!("http://{}", addr));
+        let client = OsvClient::with_base_url(format!("http://{}", addr)).without_retry_delay();
         let started = Instant::now();
         let outcome = tokio::time::timeout(
             Duration::from_secs(10),
@@ -1379,7 +1389,8 @@ mod tests {
     async fn batch_failure_error_includes_package_names_on_network_error() {
         // Point at a closed port so reqwest fails to connect. Package names
         // should still be embedded in the resulting error message.
-        let client = OsvClient::with_base_url("http://127.0.0.1:1/".to_string());
+        let client =
+            OsvClient::with_base_url("http://127.0.0.1:1/".to_string()).without_retry_delay();
         let pkgs = vec![
             Package {
                 name: "lonely-pkg".into(),
@@ -1400,6 +1411,164 @@ mod tests {
         assert!(
             err.contains("lonely-pkg") && err.contains("another-pkg"),
             "network-level errors should still name the failing packages: {err}"
+        );
+        assert!(
+            err.to_lowercase().contains("connect"),
+            "the error should say what went wrong, not only that sending failed: {err}"
+        );
+    }
+
+    // ─── transient failures ──────────────────────────────────────────────────
+
+    fn one_package() -> [Package; 1] {
+        [Package {
+            name: "requests".into(),
+            version: "2.0.0".into(),
+            ecosystem: Ecosystem::PyPI,
+        }]
+    }
+
+    /// An advisory for [`one_package`] fixed in 2.31.0.
+    fn advisory() -> serde_json::Value {
+        serde_json::json!({
+            "id": "GHSA-transient",
+            "affected": [{
+                "package": {"name": "requests", "ecosystem": "PyPI"},
+                "ranges": [{
+                    "type": "ECOSYSTEM",
+                    "events": [{"introduced": "0"}, {"fixed": "2.31.0"}]
+                }]
+            }]
+        })
+    }
+
+    /// Answers `status` `failures` times, then `body`.
+    async fn fail_then_answer(
+        server: &wiremock::MockServer,
+        on: wiremock::MockBuilder,
+        status: u16,
+        failures: u64,
+        body: serde_json::Value,
+    ) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use wiremock::ResponseTemplate;
+        let seen = AtomicU64::new(0);
+        on.respond_with(move |_: &wiremock::Request| {
+            if seen.fetch_add(1, Ordering::SeqCst) < failures {
+                ResponseTemplate::new(status)
+            } else {
+                ResponseTemplate::new(200).set_body_json(body.clone())
+            }
+        })
+        .expect(failures + 1)
+        .mount(server)
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_batch_query_survives_transient_server_errors() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer};
+
+        for status in [429, 500, 503, 504] {
+            let server = MockServer::start().await;
+            fail_then_answer(
+                &server,
+                Mock::given(method("POST")).and(path("/querybatch")),
+                status,
+                4,
+                serde_json::json!({"results": [{"vulns": []}]}),
+            )
+            .await;
+            let client = OsvClient::with_base_url(server.uri()).without_retry_delay();
+            let audit = client.check_packages(&one_package()).await.unwrap();
+            assert!(audit.errors.is_empty(), "{status}: {:?}", audit.errors);
+            assert_eq!(audit.safe_count, 1, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_query_survives_a_dropped_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Closed before any answer, as a failing proxy does.
+            drop(listener.accept().await.unwrap());
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await.unwrap();
+            let body = r#"{"results":[{"vulns":[]}]}"#;
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(answer.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
+        let client = OsvClient::with_base_url(format!("http://{addr}")).without_retry_delay();
+        let audit = client.check_packages(&one_package()).await.unwrap();
+        server.abort();
+        assert!(audit.errors.is_empty(), "{:?}", audit.errors);
+        assert_eq!(audit.safe_count, 1);
+    }
+
+    #[tokio::test]
+    async fn a_batch_query_gives_up_after_its_last_attempt() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // A refused query cannot succeed on a repeat, an outage can.
+        for (status, requests) in [(400, 1), (503, u64::from(BATCH_RETRY.attempts))] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/querybatch"))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(requests)
+                .mount(&server)
+                .await;
+            let client = OsvClient::with_base_url(server.uri()).without_retry_delay();
+            let audit = client.check_packages(&one_package()).await.unwrap();
+            assert_eq!(audit.errors.len(), 1, "{:?}", audit.errors);
+            assert!(
+                audit.errors[0].contains(&status.to_string()),
+                "{:?}",
+                audit.errors
+            );
+            assert_eq!(audit.safe_count, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transient_detail_failure_keeps_the_fixed_version() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/querybatch"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{"vulns": [{"id": "GHSA-transient"}]}]
+            })))
+            .mount(&server)
+            .await;
+        fail_then_answer(
+            &server,
+            Mock::given(method("GET")).and(path("/vulns/GHSA-transient")),
+            503,
+            1,
+            advisory(),
+        )
+        .await;
+        let client = OsvClient::with_base_url(server.uri());
+        let audit = client.check_packages(&one_package()).await.unwrap();
+        assert_eq!(
+            audit.vulnerable[0].vulnerabilities[0]
+                .fixed_version
+                .as_deref(),
+            Some("2.31.0")
         );
     }
 

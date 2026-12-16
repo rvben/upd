@@ -465,6 +465,10 @@ impl<R: Registry> Registry for CachedRegistry<R> {
         self.inner.list_versions(package).await
     }
 
+    fn publish_date_sources(&self, package: &str) -> Vec<String> {
+        self.inner.publish_date_sources(package)
+    }
+
     /// Forwarded, not cached: the version cache stores a single version string
     /// per key, and the callers already deduplicate ref lookups per repo within
     /// a run. Forwarding is not optional - a method left to the trait default
@@ -1259,6 +1263,19 @@ mod forwarding_tests {
                 .await
                 .unwrap(),
             sha
+        );
+    }
+
+    #[test]
+    fn cached_registry_names_the_inner_registrys_publish_date_sources() {
+        let cached = CachedRegistry::new(
+            crate::registry::PyPiRegistry::with_index_url("https://index.example".to_string()),
+            Cache::new_shared(),
+            true,
+        );
+        assert_eq!(
+            cached.publish_date_sources("requests"),
+            ["https://index.example"]
         );
     }
 

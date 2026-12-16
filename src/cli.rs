@@ -581,6 +581,21 @@ pub enum GitlabOrgCommand {
         #[arg(long, value_name = "JOB")]
         lock_job: String,
     },
+    /// Sum up a lock pipeline whose project jobs may fail
+    ///
+    /// The last job of a lock mode run with UPD_MAX_FAILED_PROJECTS above 0.
+    /// Lists every project that failed in the pipeline, and fails when more
+    /// did than the limit allows, or when the run itself did not finish.
+    /// Configured as `gitlab org run` is, plus CI_PIPELINE_ID and
+    /// CI_PROJECT_ID.
+    Summary {
+        /// The JSON report `gitlab org plan` wrote for this pipeline.
+        #[arg(long, value_name = "FILE")]
+        plan: PathBuf,
+        /// The JSON report `gitlab org run` wrote in this pipeline.
+        #[arg(long, value_name = "FILE")]
+        report: PathBuf,
+    },
 }
 
 /// The project lane a lock mode job handles.

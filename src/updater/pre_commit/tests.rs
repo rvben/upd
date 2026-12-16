@@ -1057,7 +1057,7 @@ async fn a_guarded_rev_is_reported_without_a_lookup_while_its_neighbour_updates(
 /// Most hook repositories are mirrors that publish tags and never cut a GitHub
 /// release, so a cooldown that reads publish dates from releases alone is off
 /// for exactly the repositories pre-commit points at: the run reported
-/// "cooldown unavailable for github-releases" once and offered every hook
+/// cooldown as unavailable for github-releases once and offered every hook
 /// update anyway, however new.
 #[tokio::test]
 async fn a_hook_repository_without_releases_is_still_held_to_the_cooldown() {
