@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.13](https://github.com/rvben/upd/compare/v0.18.12...v0.18.13) - 2026-12-16
+
+### Added
+
+- **ci**: let callers choose the dependency review runner ([c22235e](https://github.com/rvben/upd/commit/c22235e553f79f6ce1fa919f30422069793f0b77))
+
+### Fixed
+
+- **ci**: keep dependency runs without a proposal green and cheap ([e4ba064](https://github.com/rvben/upd/commit/e4ba064eefdd67b37f80ffda1070b93f143aa0f0))
+
 ## [0.18.12](https://github.com/rvben/upd/compare/v0.18.11...v0.18.12) - 2026-12-15
 
 ### Added
