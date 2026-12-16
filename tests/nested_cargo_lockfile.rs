@@ -237,3 +237,91 @@ async fn a_renamed_dependency_refreshes_the_real_package_in_the_lockfile() {
             .contains("2.0.1")
     );
 }
+
+const MEMBER_CARGO_TOML: &str = "[package]\nname = \"t\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ndupcrate = \"1.2.3\"\n";
+
+/// Runs `upd update --apply --lock` over a workspace whose root manifest is
+/// `root_manifest` and whose one member, `crates/t`, depends on `dupcrate`,
+/// and returns the fake `cargo` log and upd's stderr.
+async fn bump_a_workspace_member(root_manifest: &str) -> (tempfile::TempDir, String, String) {
+    let server = wiremock::MockServer::start().await;
+    mount_crates_latest(&server, "dupcrate", "2.0.1").await;
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("Cargo.toml"), root_manifest).unwrap();
+    fs::write(tmp.path().join("Cargo.lock"), ROOT_CARGO_LOCK).unwrap();
+    fs::create_dir_all(tmp.path().join("crates/t")).unwrap();
+    fs::write(tmp.path().join("crates/t/Cargo.toml"), MEMBER_CARGO_TOML).unwrap();
+    let bin_dir = tmp.path().join("fakebin");
+    fs::create_dir(&bin_dir).unwrap();
+    let log = tmp.path().join("cargo-invocations.log");
+    write_fake_tool(&bin_dir, "cargo", FAKE_CARGO);
+    let (stdout, stderr, code) = run_with_env(
+        &[
+            "update",
+            "--package",
+            "dupcrate",
+            "--apply",
+            "--lock",
+            "--no-cache",
+            ".",
+        ],
+        tmp.path(),
+        &[
+            ("CARGO_REGISTRIES_CRATES_IO_INDEX", &server.uri()),
+            ("PATH", &path_with(&bin_dir)),
+            ("FAKE_LOG", &log.display().to_string()),
+        ],
+    );
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(
+        fs::read_to_string(tmp.path().join("crates/t/Cargo.toml"))
+            .unwrap()
+            .contains("dupcrate = \"2.0.1\""),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    let invocations = fs::read_to_string(&log).unwrap_or_default();
+    (tmp, invocations, stderr)
+}
+
+fn assert_root_lock_refreshed(tmp: &tempfile::TempDir, invocations: &str, stderr: &str) {
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let lines: Vec<&str> = invocations
+        .lines()
+        .filter(|line| line.contains("update"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{invocations}\nstderr: {stderr}");
+    let (dir, args) = lines[0].split_once(' ').unwrap();
+    assert_eq!(
+        fs::canonicalize(dir).unwrap(),
+        root,
+        "the refresh must run at the workspace root: {invocations}"
+    );
+    assert_eq!(args, "update -p dupcrate", "{invocations}");
+    assert!(!stderr.contains("no lockfile found"), "stderr: {stderr}");
+    assert!(
+        fs::read_to_string(root.join("Cargo.lock"))
+            .unwrap()
+            .contains("version = \"2.0.1\""),
+        "the root Cargo.lock was not refreshed\nstderr: {stderr}"
+    );
+}
+
+/// A member of a virtual workspace has no lockfile of its own: its edit
+/// refreshes the root `Cargo.lock`, which `cargo check --locked` reads.
+#[tokio::test]
+async fn a_virtual_workspace_member_refreshes_the_root_lockfile() {
+    let (tmp, invocations, stderr) =
+        bump_a_workspace_member("[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\n").await;
+    assert_root_lock_refreshed(&tmp, &invocations, &stderr);
+}
+
+/// A root package that is itself up to date still lets its member's edit
+/// refresh the shared lockfile at the root, not beside the member.
+#[tokio::test]
+async fn a_member_beside_an_unchanged_root_package_refreshes_the_root_lockfile() {
+    let (tmp, invocations, stderr) = bump_a_workspace_member(
+        "[package]\nname = \"root\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\nmembers = [\"crates/t\"]\n",
+    )
+    .await;
+    assert_root_lock_refreshed(&tmp, &invocations, &stderr);
+}
