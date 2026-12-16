@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.14](https://github.com/rvben/upd/compare/v0.18.13...v0.18.14) - 2026-12-16
+
+### Added
+
+- **gitlab**: let a set number of projects fail an organization run ([5a0b129](https://github.com/rvben/upd/commit/5a0b129b0c95e82bd03a8e2a821c02cad0b359a4))
+
+### Fixed
+
+- **gitlab**: hold back only the ecosystem whose lockfile lock mode cannot check ([9ae08a4](https://github.com/rvben/upd/commit/9ae08a4774cf374792aca8f673b4e2115718a34c))
+- **cooldown**: read Simple API upload times and name an index without any ([e5eca07](https://github.com/rvben/upd/commit/e5eca07f05d8b6fe4f4efff0e02c377cf648ba15))
+- **audit**: retry OSV queries through a short outage ([12af366](https://github.com/rvben/upd/commit/12af366d0b418d25adc8d5c6f4ad47cf5c0fb405))
+
 ## [0.18.13](https://github.com/rvben/upd/compare/v0.18.12...v0.18.13) - 2026-12-16
 
 ### Added
