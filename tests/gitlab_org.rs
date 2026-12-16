@@ -1700,7 +1700,9 @@ checksum = "00"
 
 /// An updater that edits manifests always and lockfiles only when asked to
 /// relock, as `upd` does. `scenario.txt` in the repository picks what it
-/// changes; every invocation is logged with the `UV_NO_BUILD` it saw.
+/// changes; every invocation is logged with the `UV_NO_BUILD`, `GOTOOLCHAIN`
+/// and `GOWORK` it saw. Relocking a Go module raises its `go` line, as `go
+/// mod tidy` does when an updated module needs a newer Go.
 const LOCK_UPDATER: &str = r##"#!/usr/bin/env bash
 set -euo pipefail
 if [ "${1:-}" = gitlab ]; then
@@ -1712,7 +1714,7 @@ if [ -n "${UPD_GITLAB_TOKEN+set}" ]; then
 fi
 name="$(cat project.txt)"
 scenario="$(cat scenario.txt)"
-printf '%s | UV_NO_BUILD=%s\n' "$*" "${UV_NO_BUILD:-}" >> "$FAKE_LOG/$name.calls"
+printf '%s | UV_NO_BUILD=%s | GOTOOLCHAIN=%s GOWORK=%s\n' "$*" "${UV_NO_BUILD:-}" "${GOTOOLCHAIN:-}" "${GOWORK:-}" >> "$FAKE_LOG/$name.calls"
 case " $* " in
   *" --lock "*) locking=1 ;;
   *" --fix-audit "*" --no-lock "*) locking=0 ;;
@@ -1746,6 +1748,25 @@ version=1.1.0 bump=minor majors=0 minors=1
 case " $* " in
   *" --only-bump major "*) version=2.0.0 bump=major majors=1 minors=0 ;;
 esac
+# Writes the Go module in directory $1 as the update leaves it: relocking
+# raises its go line and adds the new version's checksums to go.sum.
+write_go_module() {
+  local go=1.22 extra=""
+  if [ "$locking" = 1 ]; then
+    go=1.26.0
+    if [ "$scenario" = go-replace ]; then
+      extra='replace example.test/example => example.test/fork v1.1.0'
+    fi
+    cat >> "$1/go.sum" <<SUM
+example.test/example v$version h1:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
+example.test/example v$version/go.mod h1:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=
+SUM
+  fi
+  printf 'module example.test/app\n\ngo %s\n\nrequire example.test/example v%s\n%s\n' "$go" "$version" "$extra" > "$1/go.mod"
+}
+empty_report() {
+  echo '{"command":"update","mode":"applied","files":[],"summary":{"files_scanned":0,"files_with_changes":0,"updates_total":0,"updates_major":0,"updates_minor":0,"updates_patch":0,"pinned":0,"ignored":0,"errors":0,"warnings":0}}'
+}
 failure=""
 case "$scenario:$locking" in
   registry-fails:*)
@@ -1754,6 +1775,8 @@ case "$scenario:$locking" in
     failure='{"file":"pyproject.toml","kind":"lockfile","message":"uv lock failed: the resolver gave up"}' ;;
   uv-sdist:1)
     failure='{"file":"pyproject.toml","kind":"lockfile","message":"uv lock failed: error: No solution found when resolving dependencies\n  cause: Because example==1.1.0 has no usable wheels, your project'"'"'s requirements are unsatisfiable.\n\nhint: Wheels are required for `example` because building from source is disabled for all packages (i.e., with `--no-build`)"}' ;;
+  go-newer:1)
+    failure='{"file":"go.mod","kind":"lockfile","message":"go mod tidy failed: go: go.mod requires go >= 1.99 (running go 1.27.4; GOTOOLCHAIN=local)"}' ;;
 esac
 if [ -n "$failure" ]; then
   cat <<JSON
@@ -1767,14 +1790,19 @@ case "$scenario" in
     echo '{"command":"update","mode":"applied","files":[],"summary":{"files_scanned":1,"files_with_changes":0,"updates_total":0,"updates_major":0,"updates_minor":0,"updates_patch":0,"pinned":0,"ignored":0,"errors":0,"warnings":0}}'
     exit 0
     ;;
-  go)
+  go|go-replace|go-newer)
     case " $* " in
-      *" --exclude-lang "*go*)
-        echo '{"command":"update","mode":"applied","files":[],"summary":{"files_scanned":0,"files_with_changes":0,"updates_total":0,"updates_major":0,"updates_minor":0,"updates_patch":0,"pinned":0,"ignored":0,"errors":0,"warnings":0}}'
-        exit 0 ;;
+      *" --exclude-lang "*go*) empty_report; exit 0 ;;
     esac
     file=go.mod
-    printf 'module example.test/app\n\nrequire example.test/example v%s\n' "$version" > go.mod
+    write_go_module .
+    ;;
+  yarn)
+    case " $* " in
+      *" --exclude-lang "*node*) empty_report; exit 0 ;;
+    esac
+    file=package.json
+    printf '{"dependencies": {"example": "%s"}}\n' "$version" > package.json
     ;;
   *)
     manifest="$version"
@@ -1784,9 +1812,10 @@ case "$scenario" in
     printf '[project]\nname = "app"\nversion = "0.1.0"\ndependencies = ["example==%s"]\n' "$manifest" > pyproject.toml
     case "$scenario $*" in
       "uv+go "*" --exclude-lang "*go*) ;;
-      "uv+go "*)
-        mkdir -p service
-        printf 'module example.test/app\n\nrequire example.test/example v%s\n' "$version" > service/go.mod ;;
+      "uv+go "*) write_go_module service ;;
+      "uv+yarn "*" --exclude-lang "*node*) ;;
+      "uv+yarn "*)
+        printf '{"dependencies": {"example": "%s"}}\n' "$version" > web/package.json ;;
     esac
     if [ "$locking" = 1 ]; then
       cat > uv.lock <<LOCK
@@ -1862,8 +1891,10 @@ fn finish(mut command: Command) -> (i32, Value, String) {
 struct Toolbox {
     /// `git`, and the shell tools the fake updater uses.
     base: PathBuf,
-    /// `uv` and `cargo`, printing a version and doing nothing else.
+    /// `uv`, `cargo` and `go`, printing a version and doing nothing else.
     lock_tools: PathBuf,
+    /// The same without `go`.
+    without_go: PathBuf,
 }
 
 impl Toolbox {
@@ -1874,13 +1905,30 @@ impl Toolbox {
             std::os::unix::fs::symlink(on_path(program), base.join(program)).unwrap();
         }
         let lock_tools = root.join("lock-tools");
-        fs::create_dir(&lock_tools).unwrap();
-        for (program, version) in [("uv", "uv 0.9.0 (fake)"), ("cargo", "cargo 1.90.0 (fake)")] {
-            let script = lock_tools.join(program);
-            fs::write(&script, format!("#!/bin/sh\necho '{version}'\n")).unwrap();
-            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let without_go = root.join("lock-tools-without-go");
+        for (dir, programs) in [
+            (&lock_tools, &["uv", "cargo", "go"][..]),
+            (&without_go, &["uv", "cargo"]),
+        ] {
+            fs::create_dir(dir).unwrap();
+            for program in programs {
+                // go answers only `go version`, as the real one does.
+                let script = match *program {
+                    "go" => "#!/bin/sh\n[ \"$1\" = version ] || exit 2\necho 'go version go1.27.4 fake'\n"
+                        .to_string(),
+                    "cargo" => "#!/bin/sh\necho 'cargo 1.90.0 (fake)'\n".to_string(),
+                    _ => "#!/bin/sh\necho 'uv 0.9.0 (fake)'\n".to_string(),
+                };
+                let path = dir.join(program);
+                fs::write(&path, script).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
         }
-        Self { base, lock_tools }
+        Self {
+            base,
+            lock_tools,
+            without_go,
+        }
     }
 }
 
@@ -2113,7 +2161,7 @@ async fn a_lock_project_is_relocked_without_the_token_and_published_with_it() {
         calls[1].starts_with("update --apply --format json --lock --config .updrc.toml"),
         "{calls:#?}"
     );
-    assert!(calls[1].ends_with(" | UV_NO_BUILD=1"), "{calls:#?}");
+    assert!(calls[1].contains(" | UV_NO_BUILD=1 |"), "{calls:#?}");
     assert_eq!(
         org.file_on(81, BRANCH, "pyproject.toml"),
         None,
@@ -2143,7 +2191,7 @@ async fn a_lock_project_is_relocked_without_the_token_and_published_with_it() {
     prepare_and_lock(&org, &toolbox, 82, "ordinary");
     let calls = org.calls("acme/builds");
     assert!(calls[1].contains("--lock"), "{calls:#?}");
-    assert!(calls[1].ends_with(" | UV_NO_BUILD="), "{calls:#?}");
+    assert!(calls[1].contains(" | UV_NO_BUILD= |"), "{calls:#?}");
     let (code, report, stderr) = org.publish(82, "ordinary");
     assert_eq!(code, 0, "{report:#}\n{stderr}");
     assert_eq!(report["result"]["outcome"], "published", "{report:#}");
@@ -2616,54 +2664,57 @@ async fn the_lock_job_refuses_the_token_and_needs_its_tools() {
 #[tokio::test]
 async fn prepare_refuses_a_lockfile_lock_mode_cannot_check() {
     let (mut org, _toolbox) = Org::locking().await;
-    org.project(
-        92,
-        "acme/go",
-        &[
-            Entry::File(".updrc.toml", LOCK_OPTED_IN),
-            Entry::File("scenario.txt", "go"),
-            Entry::File(
-                "go.mod",
-                "module example.test/app\n\nrequire example.test/example v1.0.0\n",
-            ),
-            Entry::File("go.sum", "example.test/example v1.0.0 h1:AAAA=\n"),
-        ],
-    );
+    yarn_project(&mut org, 92, "acme/web");
     org.serve().await;
 
     let (code, _, stderr) = org.prepare(92, "ordinary");
 
     assert_eq!(code, 2, "{stderr}");
     assert!(
-        stderr.contains("lock mode does not support go.sum yet; nothing was published"),
+        stderr.contains("lock mode does not support yarn.lock yet; nothing was published"),
         "{stderr}"
     );
     assert!(!org.job_dir(92, "ordinary").join("work.json").exists());
-    assert_eq!(org.file_on(92, BRANCH, "go.mod"), None);
+    assert_eq!(org.file_on(92, BRANCH, "package.json"), None);
     assert!(org.created_merge_request(92).await.is_none());
 }
 
-/// Go's lockfile is one lock mode cannot check, so the Go updates wait while
-/// the Python ones go out, and the merge request says which is which.
+/// A project whose only ecosystem is one lock mode cannot check.
+fn yarn_project(org: &mut Org, id: u64, path: &str) {
+    org.project(
+        id,
+        path,
+        &[
+            Entry::File(".updrc.toml", LOCK_OPTED_IN),
+            Entry::File("scenario.txt", "yarn"),
+            Entry::File("package.json", PACKAGE_JSON),
+            Entry::File("yarn.lock", YARN_LOCK),
+        ],
+    );
+}
+
+const PACKAGE_JSON: &str = "{\"dependencies\": {\"example\": \"1.0.0\"}}\n";
+const YARN_LOCK: &str = "# yarn lockfile v1\n\nexample@1.0.0:\n  version \"1.0.0\"\n";
+
+/// Yarn's lockfile is one lock mode cannot check, so the Node updates wait
+/// while the Python ones go out, and the merge request says which is which.
 #[tokio::test]
 async fn an_unsupported_lockfile_holds_back_only_its_own_ecosystem() {
-    const GO_MOD: &str = "module example.test/app\n\nrequire example.test/example v1.0.0\n";
-    const GO_SUM: &str = "example.test/example v1.0.0 h1:AAAA=\n";
     let (mut org, toolbox) = Org::locking().await;
     org.project(
         94,
         "acme/mixed",
         &[
             Entry::File(".updrc.toml", LOCK_OPTED_IN),
-            Entry::File("scenario.txt", "uv+go"),
+            Entry::File("scenario.txt", "uv+yarn"),
             Entry::File("pyproject.toml", PYPROJECT),
             Entry::File("uv.lock", UV_LOCK),
-            Entry::File("service/go.mod", GO_MOD),
-            Entry::File("service/go.sum", GO_SUM),
+            Entry::File("web/package.json", PACKAGE_JSON),
+            Entry::File("web/yarn.lock", YARN_LOCK),
         ],
     );
     org.serve().await;
-    let left_out = json!([{"ecosystem": "go", "lockfiles": ["service/go.sum"]}]);
+    let left_out = json!([{"ecosystem": "node", "lockfiles": ["web/yarn.lock"]}]);
 
     let (code, report, stderr) = org.prepare(94, "ordinary");
     assert_eq!(code, 0, "{report:#}\n{stderr}");
@@ -2672,7 +2723,7 @@ async fn an_unsupported_lockfile_holds_back_only_its_own_ecosystem() {
     assert_eq!(report["left_out"], left_out, "{report:#}");
     assert!(
         stderr.contains(
-            "warning: lock mode does not support service/go.sum yet; leaving out every go update and security fix"
+            "warning: lock mode does not support web/yarn.lock yet; leaving out every node update and security fix"
         ),
         "{stderr}"
     );
@@ -2684,7 +2735,154 @@ async fn an_unsupported_lockfile_holds_back_only_its_own_ecosystem() {
     assert!(
         calls
             .last()
-            .is_some_and(|call| call.contains("--exclude-lang nix,go")),
+            .is_some_and(|call| call.contains("--exclude-lang nix,node ")),
+        "the lock job ran without the exclusion: {calls:#?}"
+    );
+
+    let (code, report, stderr) = org.publish(94, "ordinary");
+    assert_eq!(code, 0, "{report:#}\n{stderr}");
+    assert_eq!(report["left_out"], left_out, "{report:#}");
+    assert_eq!(
+        org.file_on(94, BRANCH, "web/package.json").as_deref(),
+        Some(PACKAGE_JSON)
+    );
+    assert!(
+        org.file_on(94, BRANCH, "pyproject.toml")
+            .is_some_and(|manifest| manifest.contains("example==1.1.0"))
+    );
+    let merge_request = org.created_merge_request(94).await.expect("created");
+    let description = merge_request["description"].as_str().unwrap();
+    assert!(
+        description.contains(
+            "**Not covered: <code>node</code>.** upd has updates for it, but lock mode cannot regenerate <code>web/yarn.lock</code>."
+        ),
+        "{description}"
+    );
+}
+
+const GO_MOD: &str = "module example.test/app\n\ngo 1.22\n\nrequire example.test/example v1.0.0\n";
+const GO_SUM: &str = "example.test/example v1.0.0 h1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n\
+                      example.test/example v1.0.0/go.mod h1:DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD=\n";
+
+/// A project with a Python package and a Go module in `service/`.
+fn uv_and_go_project(org: &mut Org, id: u64, path: &str) {
+    org.project(
+        id,
+        path,
+        &[
+            Entry::File(".updrc.toml", LOCK_OPTED_IN),
+            Entry::File("scenario.txt", "uv+go"),
+            Entry::File("pyproject.toml", PYPROJECT),
+            Entry::File("uv.lock", UV_LOCK),
+            Entry::File("service/go.mod", GO_MOD),
+            Entry::File("service/go.sum", GO_SUM),
+        ],
+    );
+}
+
+/// The lock job relocks the Go module with only the Go on its PATH and
+/// without a workspace file; the `go` line `go mod tidy` raised is published
+/// and named in the merge request.
+#[tokio::test]
+async fn a_go_module_is_relocked_and_its_raised_go_line_named() {
+    let (mut org, toolbox) = Org::locking().await;
+    uv_and_go_project(&mut org, 94, "acme/mixed");
+    org.serve().await;
+
+    let (code, report, stderr) = org.prepare(94, "ordinary");
+    assert_eq!(code, 0, "{report:#}\n{stderr}");
+    assert_eq!(
+        report["lockfiles"],
+        json!(["service/go.sum", "uv.lock"]),
+        "{report:#}"
+    );
+    assert_eq!(report.get("left_out"), None, "{report:#}");
+
+    let (code, report, stderr) =
+        org.lock_worker(94, "ordinary", &[&toolbox.lock_tools, &toolbox.base]);
+    assert_eq!(code, 0, "{report:#}\n{stderr}");
+    assert_eq!(
+        report["tools"],
+        json!({"go": "go version go1.27.4 fake", "uv": "uv 0.9.0 (fake)"}),
+        "{report:#}"
+    );
+    let calls = org.calls("acme/mixed");
+    assert!(
+        calls[0].ends_with(" | GOTOOLCHAIN= GOWORK="),
+        "prepare pinned go: {calls:#?}"
+    );
+    assert!(
+        calls
+            .last()
+            .is_some_and(|call| call.ends_with(" | GOTOOLCHAIN=local GOWORK=off")),
+        "the lock job did not pin go: {calls:#?}"
+    );
+
+    let (code, report, stderr) = org.publish(94, "ordinary");
+    assert_eq!(code, 0, "{report:#}\n{stderr}");
+    assert_eq!(report["result"]["outcome"], "published", "{report:#}");
+    assert!(
+        stderr.contains("note: regenerating service/go.mod raised its go line from 1.22 to 1.26.0"),
+        "{stderr}"
+    );
+    let go_mod = org.file_on(94, BRANCH, "service/go.mod").unwrap();
+    assert!(
+        go_mod.contains("go 1.26.0\n") && go_mod.contains("example.test/example v1.1.0"),
+        "{go_mod}"
+    );
+    let go_sum = org.file_on(94, BRANCH, "service/go.sum").unwrap();
+    assert!(go_sum.starts_with(GO_SUM), "{go_sum}");
+    assert!(
+        go_sum.contains("example.test/example v1.1.0 h1:"),
+        "{go_sum}"
+    );
+    assert!(
+        org.file_on(94, BRANCH, "uv.lock")
+            .is_some_and(|lock| lock.contains("version = \"1.1.0\""))
+    );
+    let merge_request = org.created_merge_request(94).await.expect("created");
+    let description = merge_request["description"].as_str().unwrap();
+    assert!(
+        description.contains(
+            "> **Go version raised.** Regenerating <code>service/go.mod</code> raised its `go` line from <code>1.22</code> to <code>1.26.0</code>"
+        ),
+        "{description}"
+    );
+    assert!(!description.contains("Not covered"), "{description}");
+}
+
+/// A lock image without `go` leaves the Go module as it is and publishes
+/// the Python update, naming the missing tool.
+#[tokio::test]
+async fn a_lock_job_without_go_leaves_only_go_out() {
+    let (mut org, toolbox) = Org::locking().await;
+    uv_and_go_project(&mut org, 94, "acme/mixed");
+    org.serve().await;
+    let left_out =
+        json!([{"ecosystem": "go", "lockfiles": ["service/go.sum"], "missing_tool": "go"}]);
+
+    let (code, report, stderr) = org.prepare(94, "ordinary");
+    assert_eq!(code, 0, "{report:#}\n{stderr}");
+    let (code, report, stderr) =
+        org.lock_worker(94, "ordinary", &[&toolbox.without_go, &toolbox.base]);
+    assert_eq!(code, 0, "{report:#}\n{stderr}");
+    assert_eq!(report["left_out"], left_out, "{report:#}");
+    assert_eq!(
+        report["tools"],
+        json!({"uv": "uv 0.9.0 (fake)"}),
+        "{report:#}"
+    );
+    assert!(
+        stderr.contains(
+            "warning: lock tool missing: go is not on PATH; leaving out every go update and security fix, which would leave service/go.sum stale"
+        ),
+        "{stderr}"
+    );
+    let calls = org.calls("acme/mixed");
+    assert!(
+        calls
+            .last()
+            .is_some_and(|call| call.contains("--exclude-lang nix,go ")),
         "the lock job ran without the exclusion: {calls:#?}"
     );
 
@@ -2702,10 +2900,103 @@ async fn an_unsupported_lockfile_holds_back_only_its_own_ecosystem() {
     let merge_request = org.created_merge_request(94).await.expect("created");
     let description = merge_request["description"].as_str().unwrap();
     assert!(
-        description.contains("**Not covered: <code>go</code>.**")
-            && description.contains("<code>service/go.sum</code>"),
+        description.contains(
+            "**Not covered: <code>go</code>.** upd has updates for it, but the lock image has no <code>go</code> to regenerate <code>service/go.sum</code>."
+        ),
         "{description}"
     );
+}
+
+/// The lock job runs repository code, so what it says it left out is
+/// checked against the plan before it reaches the merge request.
+#[tokio::test]
+async fn a_lock_job_cannot_claim_to_leave_out_what_it_had_tools_for() {
+    let (mut org, toolbox) = Org::locking().await;
+    uv_and_go_project(&mut org, 94, "acme/mixed");
+    org.serve().await;
+    prepare_and_lock(&org, &toolbox, 94, "ordinary");
+    let result = org.job_dir(94, "ordinary").join("result/result.json");
+    let honest: Value = serde_json::from_slice(&fs::read(&result).unwrap()).unwrap();
+    let go = json!({"ecosystem": "go", "lockfiles": ["service/go.sum"], "missing_tool": "go"});
+    let python = json!({"ecosystem": "python", "lockfiles": ["uv.lock"], "missing_tool": "uv"});
+    for (left_out, refusal) in [
+        (
+            json!([{"ecosystem": "python", "lockfiles": ["uv.lock"], "missing_tool": "go"}]),
+            "The lock job left out python, which the plan gives it no reason to",
+        ),
+        (json!([go, go]), "The lock job left out go twice"),
+        (
+            json!([go, python]),
+            "The lock job left out every lockfile, where it must fail instead",
+        ),
+    ] {
+        let mut written = honest.clone();
+        written["left_out"] = left_out;
+        fs::write(&result, serde_json::to_vec(&written).unwrap()).unwrap();
+
+        let (code, _, stderr) = org.publish(94, "ordinary");
+        assert_eq!(code, 2, "{stderr}");
+        assert!(stderr.contains(refusal), "{stderr}");
+        assert_eq!(org.file_on(94, BRANCH, "pyproject.toml"), None);
+    }
+}
+
+/// `go mod tidy` may rewrite requirements and the `go` line, nothing else: a
+/// `replace` the lock job adds would take the module from somewhere else.
+/// The lock job never downloads a Go toolchain, so a module that needs a
+/// newer Go than the lock image has fails with a hint to change the image.
+#[tokio::test]
+async fn a_go_module_newer_than_the_lock_image_points_at_the_image() {
+    let (mut org, toolbox) = Org::locking().await;
+    org.project(
+        95,
+        "acme/go",
+        &[
+            Entry::File(".updrc.toml", LOCK_OPTED_IN),
+            Entry::File("scenario.txt", "go-newer"),
+            Entry::File("go.mod", GO_MOD),
+            Entry::File("go.sum", GO_SUM),
+        ],
+    );
+    org.serve().await;
+
+    let (code, report, stderr) = org.prepare(95, "ordinary");
+    assert_eq!(code, 0, "{report:#}\n{stderr}");
+    let (code, report, stderr) =
+        org.lock_worker(95, "ordinary", &[&toolbox.lock_tools, &toolbox.base]);
+    assert_eq!(code, 2, "{report:#}\n{stderr}");
+    assert!(
+        error_message(&stderr).contains(
+            "go.mod requires go >= 1.99 (running go 1.27.4; GOTOOLCHAIN=local). The lock job runs go with GOTOOLCHAIN=local, so it relocks only with the Go on its PATH, and a module here needs a newer one; use a lock image with a newer Go"
+        ),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn a_lock_job_that_redirects_a_go_module_is_refused() {
+    let (mut org, toolbox) = Org::locking().await;
+    org.project(
+        95,
+        "acme/go",
+        &[
+            Entry::File(".updrc.toml", LOCK_OPTED_IN),
+            Entry::File("scenario.txt", "go-replace"),
+            Entry::File("go.mod", GO_MOD),
+            Entry::File("go.sum", GO_SUM),
+        ],
+    );
+    org.serve().await;
+    prepare_and_lock(&org, &toolbox, 95, "ordinary");
+
+    let (code, _, stderr) = org.publish(95, "ordinary");
+    assert_eq!(code, 2, "{stderr}");
+    assert!(
+        stderr.contains("- go.mod: the regenerated go.mod adds a replace directive"),
+        "{stderr}"
+    );
+    assert_eq!(org.file_on(95, BRANCH, "go.mod"), None);
+    assert!(org.created_merge_request(95).await.is_none());
 }
 
 #[tokio::test]
@@ -3660,19 +3951,7 @@ async fn allowed_failures_leave_the_result_to_the_summary() {
         let (mut org, toolbox) = Org::locking().await;
         uv_project(&mut org, 81, "acme/python", LOCK_OPTED_IN, "uv");
         uv_project(&mut org, 85, "acme/drift", LOCK_OPTED_IN, "uv-drift");
-        org.project(
-            92,
-            "acme/go",
-            &[
-                Entry::File(".updrc.toml", LOCK_OPTED_IN),
-                Entry::File("scenario.txt", "go"),
-                Entry::File(
-                    "go.mod",
-                    "module example.test/app\n\nrequire example.test/example v1.0.0\n",
-                ),
-                Entry::File("go.sum", "example.test/example v1.0.0 h1:AAAA=\n"),
-            ],
-        );
+        yarn_project(&mut org, 92, "acme/web");
         org.project(
             93,
             "acme/broken",
@@ -3732,7 +4011,7 @@ async fn allowed_failures_leave_the_result_to_the_summary() {
         }
         assert!(org.file_on(81, BRANCH, "uv.lock").is_some());
         assert_eq!(org.file_on(85, BRANCH, "uv.lock"), None);
-        assert_eq!(org.file_on(92, BRANCH, "go.mod"), None);
+        assert_eq!(org.file_on(92, BRANCH, "package.json"), None);
 
         let summary: Value = serde_json::from_str(
             &fs::read_to_string(
@@ -3766,7 +4045,7 @@ async fn allowed_failures_leave_the_result_to_the_summary() {
             failed,
             [
                 ("acme/drift", "publish-85"),
-                ("acme/go", "prepare-92"),
+                ("acme/web", "prepare-92"),
                 ("acme/broken", "organization-run"),
             ]
         );
@@ -3774,7 +4053,7 @@ async fn allowed_failures_leave_the_result_to_the_summary() {
         let log = &jobs["organization-summary"].stderr;
         assert!(
             log.contains(
-                "acme/go: prepare-92 failed: https://gitlab.example.test/jobs/prepare-92\n"
+                "acme/web: prepare-92 failed: https://gitlab.example.test/jobs/prepare-92\n"
             ),
             "{log}"
         );

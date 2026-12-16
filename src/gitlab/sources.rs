@@ -6,8 +6,13 @@
 //! Every string in the parsed lockfile is classified, not a list of known
 //! fields, so a location field this module does not name is still caught:
 //! anything that looks like a location and cannot be placed is refused.
+//!
+//! A `go.sum` names no places: where a Go module comes from is set by the
+//! `go.mod` it sits beside (checked by [`super::go_mod`]) and the proxy the
+//! lock job uses. It holds checksums, and a relock may add and drop rows but
+//! never change the checksum of a module version the original already pins.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 use url::Url;
@@ -45,6 +50,9 @@ enum Format {
 /// Refuses `result` when it fetches from a place `base` does not, or when
 /// upd cannot tell where a lockfile of this kind fetches from.
 pub fn check(kind: LockfileType, base: &str, result: &str) -> Result<(), String> {
+    if kind == LockfileType::GoSum {
+        return check_go_sum(base, result);
+    }
     let name = kind.filename();
     let known = locations(kind, base).map_err(|error| format!("the original {name}: {error}"))?;
     let found =
@@ -68,7 +76,71 @@ pub fn check(kind: LockfileType, base: &str, result: &str) -> Result<(), String>
 
 /// Whether upd can check where a lockfile of `kind` fetches from.
 pub fn is_checkable(kind: LockfileType) -> bool {
-    format(kind).is_some()
+    kind == LockfileType::GoSum || format(kind).is_some()
+}
+
+/// Refuses a regenerated `go.sum` that changes a checksum the original
+/// pins, or either one when it is not a `go.sum` as Go writes it.
+fn check_go_sum(base: &str, result: &str) -> Result<(), String> {
+    let known = go_sum_rows(base).map_err(|error| format!("the original go.sum: {error}"))?;
+    let found = go_sum_rows(result).map_err(|error| format!("the regenerated go.sum: {error}"))?;
+    for (key, hash) in &found {
+        if let Some(pinned) = known.get(key)
+            && pinned != hash
+        {
+            return Err(format!(
+                "the regenerated go.sum changes the checksum of {} {}{}, which the original pins as {pinned}",
+                key.0, key.1, key.2
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Each `go.sum` row's checksum by module, version and `/go.mod` suffix.
+fn go_sum_rows(text: &str) -> Result<BTreeMap<(String, String, String), String>, String> {
+    let mut rows = BTreeMap::new();
+    for (index, line) in text.lines().enumerate() {
+        let number = index + 1;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let [module, version, hash] = fields[..] else {
+            return Err(format!(
+                "line {number} is not a module, a version and a checksum"
+            ));
+        };
+        let (version, suffix) = match version.strip_suffix("/go.mod") {
+            Some(version) => (version, "/go.mod"),
+            None => (version, ""),
+        };
+        if !version.starts_with('v') || !is_h1_checksum(hash) {
+            return Err(format!(
+                "line {number} is not a module, a version and a checksum"
+            ));
+        }
+        let key = (module.to_string(), version.to_string(), suffix.to_string());
+        if let Some(earlier) = rows.insert(key, hash.to_string())
+            && earlier != hash
+        {
+            return Err(format!(
+                "line {number} gives {module} {version}{suffix} a second checksum"
+            ));
+        }
+    }
+    Ok(rows)
+}
+
+/// Whether `hash` is an `h1:` checksum: the base64 of a SHA-256 digest.
+fn is_h1_checksum(hash: &str) -> bool {
+    hash.strip_prefix("h1:").is_some_and(|digest| {
+        digest.len() == 44
+            && digest.ends_with('=')
+            && digest[..43]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+    })
 }
 
 fn format(kind: LockfileType) -> Option<Format> {
@@ -519,7 +591,8 @@ source = { git = "https://github.com/acme/tool?rev=v1#1111111" }
                 "uv.lock",
                 "package-lock.json",
                 "npm-shrinkwrap.json",
-                "Cargo.lock"
+                "Cargo.lock",
+                "go.sum"
             ]
         );
     }
@@ -1219,10 +1292,89 @@ source = "git+https://github.com/acme/tool?branch=main#1111111"
 
     #[test]
     fn a_lockfile_upd_cannot_read_is_refused() {
-        assert!(check(LockfileType::GoSum, "", "").is_err());
-        assert!(!is_checkable(LockfileType::GoSum));
+        assert!(check(LockfileType::YarnLock, "", "").is_err());
+        assert!(!is_checkable(LockfileType::YarnLock));
         assert!(is_checkable(LockfileType::UvLock));
         assert!(check(LockfileType::CargoLock, CARGO_BASE, "[[package").is_err());
         assert!(check(LockfileType::CargoLock, "[[package", CARGO_BASE).is_err());
+    }
+
+    const GO_SUM_BASE: &str = "\
+github.com/acme/cli v1.7.0 h1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+github.com/acme/cli v1.7.0/go.mod h1:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
+golang.org/x/text v0.14.0 h1:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=
+golang.org/x/text v0.14.0/go.mod h1:DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD=
+";
+
+    #[test]
+    fn a_go_sum_relock_may_add_and_drop_rows() {
+        assert_eq!(check(LockfileType::GoSum, GO_SUM_BASE, GO_SUM_BASE), Ok(()));
+        let relocked = format!(
+            "{}golang.org/x/text v0.45.0 h1:EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE=\n\
+             golang.org/x/text v0.45.0/go.mod h1:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF+/0=\n",
+            GO_SUM_BASE
+                .lines()
+                .take(2)
+                .map(|line| format!("{line}\n"))
+                .collect::<String>()
+        );
+        assert_eq!(check(LockfileType::GoSum, GO_SUM_BASE, &relocked), Ok(()));
+        assert_eq!(check(LockfileType::GoSum, "", GO_SUM_BASE), Ok(()));
+    }
+
+    /// Each row of a pinned version, the module itself and its `go.mod`,
+    /// keeps its own checksum.
+    #[test]
+    fn a_go_sum_that_changes_a_pinned_checksum_is_refused() {
+        for (from, row) in [
+            ("AAAA", "github.com/acme/cli v1.7.0,"),
+            ("DDDD", "golang.org/x/text v0.14.0/go.mod,"),
+        ] {
+            let result = GO_SUM_BASE.replacen(from, "ZZZZ", 1);
+            let error = check(LockfileType::GoSum, GO_SUM_BASE, &result).unwrap_err();
+            assert!(
+                error.contains(&format!(
+                    "changes the checksum of {}",
+                    row.trim_end_matches(',')
+                )),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_go_sum_upd_cannot_read_is_refused() {
+        for (what, line) in [
+            ("a missing checksum", "golang.org/x/text v0.45.0"),
+            (
+                "an extra field",
+                "golang.org/x/text v0.45.0 h1:EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE= x",
+            ),
+            (
+                "another hash kind",
+                "golang.org/x/text v0.45.0 h2:EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE=",
+            ),
+            ("a short checksum", "golang.org/x/text v0.45.0 h1:EEEE="),
+            (
+                "a version without v",
+                "golang.org/x/text 0.45.0 h1:EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE=",
+            ),
+            (
+                "a second checksum",
+                "golang.org/x/text v0.14.0 h1:EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE=",
+            ),
+        ] {
+            let result = format!("{GO_SUM_BASE}{line}\n");
+            let error = check(LockfileType::GoSum, GO_SUM_BASE, &result).unwrap_err();
+            assert!(
+                error.starts_with("the regenerated go.sum: line 5"),
+                "{what}: {error}"
+            );
+            let error = check(LockfileType::GoSum, &result, GO_SUM_BASE).unwrap_err();
+            assert!(
+                error.starts_with("the original go.sum: line 5"),
+                "{what}: {error}"
+            );
+        }
     }
 }

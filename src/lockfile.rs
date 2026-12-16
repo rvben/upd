@@ -662,7 +662,8 @@ pub fn tool_command(tool: &str) -> Command {
 /// different release of the tool than the one outside the project.
 fn probe_in(tool: &str, dir: Option<&Path>) -> ToolProbe {
     let mut command = tool_command(tool);
-    command.arg("--version");
+    // `go` has no `--version` flag; it prints its version for `go version`.
+    command.arg(if tool == "go" { "version" } else { "--version" });
     if let Some(dir) = dir {
         command.current_dir(dir);
     }

@@ -51,6 +51,13 @@ pub struct Settings {
     /// Whether regenerating a lockfile must not build a package from
     /// source; sets `UV_NO_BUILD` for every updater command.
     pub no_build: bool,
+    /// Whether `go` must use the toolchain on PATH and ignore any `go.work`;
+    /// sets `GOTOOLCHAIN=local` and `GOWORK=off` for every updater command.
+    /// The token-less lock job sets it: a relock then fails on a module
+    /// that needs a newer Go instead of downloading and running another
+    /// toolchain, and resolves each module from its own `go.mod`, as the
+    /// published result records it.
+    pub local_go: bool,
     pub auto_merge: bool,
     pub ignore_approvals: bool,
     /// Whether the ordinary lane first fixes every dependency with a
@@ -145,6 +152,7 @@ impl Settings {
             max_bump: optional("UPD_MAX_BUMP", ""),
             lock: flag("UPD_LOCK")?,
             no_build: false,
+            local_go: false,
             auto_merge: flag("UPD_AUTO_MERGE")?,
             ignore_approvals: flag("UPD_IGNORE_APPROVALS")?,
             security_remediation: match lookup("UPD_SECURITY_REMEDIATION").as_deref() {
@@ -1766,6 +1774,9 @@ async fn invoke_updater(
     if settings.no_build {
         command.env("UV_NO_BUILD", "1");
     }
+    if settings.local_go {
+        command.env("GOTOOLCHAIN", "local").env("GOWORK", "off");
+    }
     let child = command
         .args(args)
         .stdout(Stdio::piped())
@@ -1831,6 +1842,17 @@ async fn invoke_updater(
             message.push_str(". ");
             message.push_str(NO_BUILD_HINT);
         }
+        if settings.local_go
+            && errors
+                .iter()
+                .map(String::as_str)
+                .chain([stderr.as_ref()])
+                .any(|text| text.contains(LOCAL_GO_REFUSAL))
+        {
+            log.line(LOCAL_GO_HINT);
+            message.push_str(". ");
+            message.push_str(LOCAL_GO_HINT);
+        }
         return Err(match output.status.code() {
             Some(3) => Error::Network(message),
             Some(4) => Error::Input(message),
@@ -1855,6 +1877,13 @@ const NO_BUILD_REFUSAL: &str = "building from source is disabled";
 /// What to do about [`NO_BUILD_REFUSAL`] in a lock job. uv's own hint cannot
 /// know the job set `UV_NO_BUILD` or which setting lifts it.
 const NO_BUILD_HINT: &str = "The lock job runs uv with UV_NO_BUILD=1, so it cannot lock a release published only as a source distribution; set lock_build = true under [automation] in the project's .updrc.toml to let it build them";
+
+/// What `go` prints when `GOTOOLCHAIN=local` keeps it from switching to the
+/// newer toolchain a module requires.
+const LOCAL_GO_REFUSAL: &str = "GOTOOLCHAIN=local";
+
+/// What to do about [`LOCAL_GO_REFUSAL`] in a lock job.
+const LOCAL_GO_HINT: &str = "The lock job runs go with GOTOOLCHAIN=local, so it relocks only with the Go on its PATH, and a module here needs a newer one; use a lock image with a newer Go";
 
 /// The most characters of an updater error a failure message quotes.
 const QUOTED_ERROR_WIDTH: usize = 300;

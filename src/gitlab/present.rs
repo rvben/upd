@@ -89,6 +89,23 @@ pub struct LeftOut {
     pub ecosystem: String,
     /// Its lockfiles an update would have left stale, by repository path.
     pub lockfiles: Vec<String>,
+    /// The lock tool the lock job lacked; absent when lock mode cannot
+    /// check lockfiles of this kind at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing_tool: Option<String>,
+}
+
+/// A `go.mod` whose `go` line a relock raised: building the project then
+/// needs that Go version or newer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoRaise {
+    /// The `go.mod`, by repository path.
+    pub path: String,
+    /// The `go` line before the relock; absent when there was none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    pub to: String,
 }
 
 /// Job facts the presentation needs beyond the report itself.
@@ -236,6 +253,9 @@ pub struct Presentation {
     /// Ecosystems neither updated nor given security fixes.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<LeftOut>,
+    /// Each `go.mod` whose `go` line the relock raised.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub go_raised: Vec<GoRaise>,
     /// The default-branch commit the proposal is built on; absent when that
     /// is the branch's current head.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -361,8 +381,10 @@ impl Presentation {
                         .iter()
                         .map(|path| clean_str(path, 160))
                         .collect(),
+                    missing_tool: left.missing_tool.as_deref().map(|tool| clean_str(tool, 32)),
                 })
                 .collect(),
+            go_raised: Vec::new(),
             built_from: match context.base {
                 Base::Latest => None,
                 Base::Behind(commit) => Some(clean_str(commit, 64)),
@@ -370,6 +392,19 @@ impl Presentation {
         };
         presentation.title = presentation.derive_title();
         Ok(presentation)
+    }
+
+    /// Records the `go` lines the relock raised, cleaned as the rest of the
+    /// presentation is.
+    pub fn set_go_raised(&mut self, raised: &[GoRaise]) {
+        self.go_raised = raised
+            .iter()
+            .map(|raise| GoRaise {
+                path: clean_str(&raise.path, 160),
+                from: raise.from.as_deref().map(|from| clean_str(from, 32)),
+                to: clean_str(&raise.to, 32),
+            })
+            .collect();
     }
 
     /// Pretty JSON artifact, newline-terminated.
@@ -581,9 +616,10 @@ impl Presentation {
         .collect::<Vec<_>>()
         .join("\n\n");
         format!(
-            "{BRAND}\n\n{}{}{}\n\n{}\n\n{changes}\n\n{}{}{}{}\n\n{}\n\n> {} The project pipeline remains the final merge boundary.\n\n---\nPrepared by [upd](https://github.com/rvben/upd).",
+            "{BRAND}\n\n{}{}{}{}\n\n{}\n\n{changes}\n\n{}{}{}{}\n\n{}\n\n> {} The project pipeline remains the final merge boundary.\n\n---\nPrepared by [upd](https://github.com/rvben/upd).",
             self.header(),
             self.never_merged_notice(),
+            self.go_raised_notice(),
             self.left_out_notice(),
             self.facts(),
             self.confidence(),
@@ -614,9 +650,36 @@ impl Presentation {
                     0 => String::new(),
                     more => format!(" and {more} more"),
                 };
+                let reason = match &left.missing_tool {
+                    Some(tool) => format!(
+                        "the lock image has no {} to regenerate {shown}{more}",
+                        code(tool)
+                    ),
+                    None => format!("lock mode cannot regenerate {shown}{more}"),
+                };
                 format!(
-                    "\n\n> **Not covered: {}.** upd has updates for it, but lock mode cannot regenerate {shown}{more}. Its updates and security fixes are not part of this merge request.",
+                    "\n\n> **Not covered: {}.** upd has updates for it, but {reason}. Its updates and security fixes are not part of this merge request.",
                     code(&left.ecosystem),
+                )
+            })
+            .collect()
+    }
+
+    /// Names each `go.mod` whose `go` line the relock raised, since merging
+    /// raises the Go version every build of the project needs.
+    fn go_raised_notice(&self) -> String {
+        self.go_raised
+            .iter()
+            .map(|raise| {
+                let from = match &raise.from {
+                    Some(from) => format!(" from {}", code(from)),
+                    None => String::new(),
+                };
+                format!(
+                    "\n\n> **Go version raised.** Regenerating {} raised its `go` line{from} to {}. `go mod tidy` raises it when a module the project requires declares a newer one, so building the project after this merge needs Go {} or newer.",
+                    code(&raise.path),
+                    code(&raise.to),
+                    md(&raise.to),
                 )
             })
             .collect()
@@ -1232,8 +1295,9 @@ impl Presentation {
             _ => String::new(),
         };
         format!(
-            "{BRAND}\n\n{header}{}{}\n\n{security}- Major-version jumps: {}\n- Normalized specifiers: {}\n- Saved for a deliberate upgrade: {}{major_lane}\n- Needs attention: {}\n- Validation: {validation}\n\nThe detailed presentation exceeded the configured body budget, so complete decisions and evidence are retained in the pipeline artifact.\n\n> Review the project pipeline before merging.",
+            "{BRAND}\n\n{header}{}{}{}\n\n{security}- Major-version jumps: {}\n- Normalized specifiers: {}\n- Saved for a deliberate upgrade: {}{major_lane}\n- Needs attention: {}\n- Validation: {validation}\n\nThe detailed presentation exceeded the configured body budget, so complete decisions and evidence are retained in the pipeline artifact.\n\n> Review the project pipeline before merging.",
             self.never_merged_notice(),
+            self.go_raised_notice(),
             self.left_out_notice(),
             counts.updates_major,
             counts.normalized,
@@ -2063,6 +2127,65 @@ mod tests {
             ),
             "{fallback}"
         );
+    }
+
+    /// A raised `go` line and a missing lock tool reach both descriptions
+    /// and the artifact, with repository text escaped.
+    #[test]
+    fn a_raised_go_line_and_a_missing_lock_tool_are_named() {
+        let left_out = [LeftOut {
+            ecosystem: "go".to_string(),
+            lockfiles: vec!["svc/go.sum".to_string()],
+            missing_tool: Some("go".to_string()),
+        }];
+        let context = Context {
+            min_age: "",
+            max_bump: "",
+            lock: true,
+            auto_merge: false,
+            validation_configured: false,
+            changed: true,
+            changed_paths: &[],
+            lane: Lane::Ordinary,
+            security: None,
+            left_out: &left_out,
+            base: Base::Latest,
+        };
+        let report = json!({"files": [], "summary": {}});
+        let mut presentation = Presentation::from_report(&report, &context).unwrap();
+        presentation.set_go_raised(&[
+            GoRaise {
+                path: "app/go.mod".to_string(),
+                from: Some("1.22".to_string()),
+                to: "1.26.0".to_string(),
+            },
+            GoRaise {
+                path: "<b>x</b>/go.mod".to_string(),
+                from: None,
+                to: "1.21".to_string(),
+            },
+        ]);
+        let raised = "> **Go version raised.** Regenerating <code>app/go.mod</code> raised its `go` line from <code>1.22</code> to <code>1.26.0</code>. `go mod tidy` raises it when a module the project requires declares a newer one, so building the project after this merge needs Go 1.26.0 or newer.";
+        let missing = "> **Not covered: <code>go</code>.** upd has updates for it, but the lock image has no <code>go</code> to regenerate <code>svc/go.sum</code>.";
+        for description in [
+            presentation.full_description(),
+            presentation.fallback_description(),
+        ] {
+            assert!(description.contains(raised), "{description}");
+            assert!(description.contains(missing), "{description}");
+            assert!(
+                description.contains("raised its `go` line to <code>1.21</code>"),
+                "{description}"
+            );
+            assert!(!description.contains("<b>"), "{description}");
+        }
+        let artifact: Value = serde_json::from_str(&presentation.to_artifact()).unwrap();
+        assert_eq!(artifact["left_out"][0]["missing_tool"], "go");
+        assert_eq!(
+            artifact["go_raised"][0],
+            json!({"path": "app/go.mod", "from": "1.22", "to": "1.26.0"})
+        );
+        assert!(artifact["go_raised"][1].get("from").is_none());
     }
 
     fn applied(package: &str) -> Value {

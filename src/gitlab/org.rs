@@ -343,6 +343,7 @@ impl OrgSettings {
             max_bump: self.max_bump.clone(),
             lock: false,
             no_build: false,
+            local_go: false,
             auto_merge: self.auto_merge,
             ignore_approvals: self.ignore_approvals,
             security_remediation: false,

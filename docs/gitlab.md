@@ -655,12 +655,27 @@ only upd.
 
 A project takes part only when both sides allow it: the central `lock` input,
 and `lock = true` in the project's `[automation]` table. Supported lockfiles
-are `uv.lock`, `package-lock.json`, `npm-shrinkwrap.json` and `Cargo.lock`.
-npm runs with `--ignore-scripts`; uv refuses to build source distributions
-unless the project also sets `lock_build = true`.
+are `uv.lock`, `package-lock.json`, `npm-shrinkwrap.json`, `Cargo.lock` and
+`go.sum`. npm runs with `--ignore-scripts`; uv refuses to build source
+distributions unless the project also sets `lock_build = true`.
+
+A Go module is relocked with `go mod tidy`, run with `GOTOOLCHAIN=local` so
+that it never downloads another Go toolchain, and `GOWORK=off` so that a
+`go.work` file cannot pull other modules in. `go mod tidy` also rewrites
+`go.mod`, and `publish` accepts only what it does there: requirements may rise,
+appear or go, but one the update set stays at its planned version or higher;
+the `go` line may only rise; a `toolchain` line may only go, once the `go` line
+reaches it; every other directive, such as `replace`, stays as planned. The
+regenerated `go.sum` may add and drop rows but not change a checksum the
+original pins. An updated module can require a newer Go than the project
+declares, so the `go` line can rise: the `publish` log notes it, and the merge
+request says which Go building the project now needs. A module newer than the
+lock image's Go fails the lock job with a hint to use a newer image. upd does
+not run `go mod vendor`, so a project that vendors its dependencies needs it
+run on the update branch.
 
 When an update or security fix needs any other lockfile regenerated, such as
-`go.sum`, upd leaves that lockfile's whole ecosystem out of the run, its
+`yarn.lock`, upd leaves that lockfile's whole ecosystem out of the run, its
 security fixes included, and publishes the rest. The whole ecosystem waits even
 where the project also has a supported lockfile for it: a `poetry.lock` that
 needs regenerating holds back the project's `uv.lock` too. The `prepare` log
@@ -814,9 +829,12 @@ the lock job.
   match the organization job's architecture and C library. The token-holding
   jobs run in `image`, which already provides `sha256sum` for the
   organization job.
-- **A lock image with the tools.** `lock_image` must provide uv, npm or cargo
-  for the lockfiles the group uses, plus Git (or `apt-get`/`apk` to install
-  it). The child jobs use the `empty` Git strategy, so the runner must support
+- **A lock image with the tools.** `lock_image` must provide uv, npm, cargo or
+  go for the lockfiles the group uses, plus Git (or `apt-get`/`apk` to install
+  it). A lock job whose image lacks the tool for one of its project's
+  lockfiles leaves that ecosystem out, as for an unsupported lockfile, and the
+  merge request names the missing tool; one that lacks the tools for every
+  lockfile fails. The child jobs use the `empty` Git strategy, so the runner must support
   it; they never clone the central project.
 
 #### Confidentiality
