@@ -38,6 +38,12 @@ const BINARY: &str = "bin/upd";
 const MAX_INCLUDED_ARCHIVE: u64 = 5 * 1024 * 1024;
 /// Where each lane's jobs exchange their work, inside [`PLAN_DIR`].
 const WORK_DIR: &str = "work";
+/// The child's job that updates every project not handed to lock jobs.
+pub(super) const ORGANIZATION_RUN: &str = "organization-run";
+/// With failures allowed, the child's job that waits for every other one.
+const PROJECTS_FINISHED: &str = "projects-finished";
+/// With failures allowed, the child's job that decides its result.
+const ORGANIZATION_SUMMARY: &str = "organization-summary";
 
 /// The organization settings the child's jobs read, set by value in each
 /// job's script. The token is never among them: the child's jobs that need
@@ -45,7 +51,7 @@ const WORK_DIR: &str = "work";
 /// get it at all. `UPD_EXECUTABLE` stays with the runner's own environment,
 /// since it names a program on the machine that runs the job, and
 /// `UPD_LOCK_HANDED_OFF` is set on the one job that reads it.
-const FORWARDED: [&str; 19] = [
+const FORWARDED: [&str; 20] = [
     "UPD_GROUP",
     "UPD_BRANCH",
     "UPD_COMMIT_MESSAGE",
@@ -65,6 +71,7 @@ const FORWARDED: [&str; 19] = [
     "UPD_MAJOR_COMMIT_MESSAGE",
     "UPD_CONCURRENCY",
     "UPD_SHARD",
+    "UPD_MAX_FAILED_PROJECTS",
 ];
 
 /// Installs git when the job image lacks it; every child job needs it.
@@ -244,6 +251,9 @@ pub struct Plan {
     pub projects: usize,
     pub handed_off: Vec<HandedOff>,
     pub unplanned: Vec<Unplanned>,
+    /// Whether the child's jobs may fail and a summary job decides its
+    /// result.
+    pub summarized: bool,
 }
 
 impl Plan {
@@ -254,9 +264,10 @@ impl Plan {
             .sum()
     }
 
-    /// The child pipeline's job count: three per lane and `organization-run`.
+    /// The child pipeline's job count: three per lane, `organization-run`,
+    /// and the two that sum up a run whose projects may fail.
     pub fn jobs(&self) -> usize {
-        1 + 3 * self.lanes()
+        1 + 3 * self.lanes() + if self.summarized { 2 } else { 0 }
     }
 
     pub fn to_json(&self) -> Value {
@@ -334,6 +345,16 @@ fn lane_name(lane: Lane) -> &'static str {
     }
 }
 
+/// The jobs of one project lane, in the order they run: prepare, lock and
+/// publish.
+pub(super) fn lane_jobs(id: u64, lane: Lane) -> [String; 3] {
+    let suffix = match lane {
+        Lane::Ordinary => "",
+        Lane::Major => "-major",
+    };
+    ["prepare", "lock", "publish"].map(|step| format!("{step}-{id}{suffix}"))
+}
+
 /// Plans the run and writes the child pipeline and the binary its jobs run
 /// into `dir`.
 pub async fn plan(settings: &PlanSettings, dir: &Path) -> Result<Plan, Error> {
@@ -358,6 +379,7 @@ pub async fn plan(settings: &PlanSettings, dir: &Path) -> Result<Plan, Error> {
             projects: listed.len(),
             handed_off: Vec::new(),
             unplanned: Vec::new(),
+            summarized: org.max_failed_projects > 0,
         }
     } else {
         discover(org).await?
@@ -446,6 +468,7 @@ async fn discover(org: &OrgSettings) -> Result<Plan, Error> {
         projects,
         handed_off,
         unplanned,
+        summarized: org.max_failed_projects > 0,
     })
 }
 
@@ -605,14 +628,10 @@ fi"#,
         "access": "developer",
         "paths": [format!("{PLAN_DIR}/upd-org-report.json")],
     });
-    jobs.insert("organization-run".to_string(), organization);
+    jobs.insert(ORGANIZATION_RUN.to_string(), organization);
 
     for project in &plan.handed_off {
         for lane in &project.lanes {
-            let name = match lane {
-                Lane::Ordinary => project.id.to_string(),
-                Lane::Major => format!("{}-major", project.id),
-            };
             let work = format!("{PLAN_DIR}/{WORK_DIR}/{}-{}", project.id, lane_name(*lane));
             let step = |step: &str| {
                 format!(
@@ -621,11 +640,7 @@ fi"#,
                     lane_name(*lane)
                 )
             };
-            let (prepare, lock, publish) = (
-                format!("prepare-{name}"),
-                format!("lock-{name}"),
-                format!("publish-{name}"),
-            );
+            let [prepare, lock, publish] = lane_jobs(project.id, *lane);
             // Nobody downloads a project's work from the UI or API: the
             // archive carries the repository as a Git bundle.
             let mut value = with_token(job(
@@ -672,6 +687,52 @@ fi"#,
             ));
             jobs.insert(publish, value);
         }
+    }
+
+    if plan.summarized {
+        for value in jobs.values_mut() {
+            value["allow_failure"] = json!(true);
+        }
+        // Only a job without `needs` waits for every job of the stages
+        // before its own, however many there are; GitLab caps a list of
+        // `needs`. Such a job would also unpack the artifacts of all of
+        // them, the lock jobs' included, so it takes none and holds no
+        // token. The summary follows it, and `needs` the plan for the
+        // binary.
+        let mut finished = json!({
+            "stage": ".post",
+            "image": settings.image,
+            "interruptible": false,
+            "when": "always",
+            "dependencies": [],
+            "script": ["echo 'Every project job has ended.'"],
+        });
+        if !settings.runner_tags.is_empty() {
+            finished["tags"] = json!(settings.runner_tags);
+        }
+        jobs.insert(PROJECTS_FINISHED.to_string(), finished);
+
+        let report = format!("{PLAN_DIR}/upd-org-summary.json");
+        let mut summary = with_token(job(
+            &settings.image,
+            &settings.runner_tags,
+            vec![
+                json!({"job": PROJECTS_FINISHED, "artifacts": false}),
+                json!({"job": ORGANIZATION_RUN}),
+            ],
+            vec![format!(
+                "{binary} gitlab org summary --plan {PLAN_DIR}/upd-org-plan.json --report {PLAN_DIR}/upd-org-report.json --output json > {report}"
+            )],
+        ));
+        summary["stage"] = json!(".post");
+        summary["when"] = json!("always");
+        summary["artifacts"] = json!({
+            "when": "always",
+            "expire_in": "1 week",
+            "access": "developer",
+            "paths": [report],
+        });
+        jobs.insert(ORGANIZATION_SUMMARY.to_string(), summary);
     }
 
     let mut pipeline = Map::new();
@@ -739,6 +800,7 @@ mod tests {
             projects: 5,
             handed_off,
             unplanned: Vec::new(),
+            summarized: false,
         }
     }
 
@@ -1009,6 +1071,52 @@ mod tests {
                 .unwrap()
                 .contains(" --dry-run > ")
         );
+    }
+
+    #[test]
+    fn allowed_failures_add_a_summary_that_takes_nothing_from_lock_jobs() {
+        let settings = settings(&[
+            ("UPD_MAX_FAILED_PROJECTS", "2"),
+            ("UPD_RUNNER_TAGS", "trusted"),
+        ])
+        .unwrap();
+        let strict = plan(two_projects());
+        let mut plan = plan(two_projects());
+        plan.summarized = true;
+        let without = child_pipeline(&settings, &strict, DIGEST);
+        let pipeline = child_pipeline(&settings, &plan, DIGEST);
+        assert_eq!(names(&pipeline).len(), plan.jobs());
+        assert_eq!(plan.jobs(), strict.jobs() + 2);
+
+        // The project jobs are the same but for being allowed to fail.
+        for name in names(&without) {
+            assert!(without[name].get("allow_failure").is_none(), "{name}");
+            let mut expected = without[name].clone();
+            expected["allow_failure"] = json!(true);
+            assert_eq!(pipeline[name], expected, "{name}");
+        }
+
+        // A job without `needs` waits for all earlier stages. It would take
+        // every artifact of theirs too, the lock jobs' included.
+        let finished = &pipeline["projects-finished"];
+        assert!(finished.get("needs").is_none());
+        assert_eq!(finished["dependencies"], json!([]));
+        assert!(finished.get("environment").is_none());
+        let summary = &pipeline["organization-summary"];
+        assert_eq!(
+            needed(summary)[1..],
+            [
+                json!({"job": "projects-finished", "artifacts": false}),
+                json!({"job": "organization-run"}),
+            ]
+        );
+        assert_eq!(summary["environment"]["name"], "upd-organization");
+        for job in [finished, summary] {
+            assert_eq!(job["stage"], ".post");
+            assert_eq!(job["when"], "always");
+            assert_eq!(job["tags"], json!(["trusted"]));
+            assert!(job.get("allow_failure").is_none());
+        }
     }
 
     /// A job that holds the token runs only the binary the plan wrote. A lock

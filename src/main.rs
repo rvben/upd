@@ -1943,6 +1943,9 @@ async fn run() -> Result<()> {
                 allow_dropped,
             } => run_gitlab_org(&cli, projects, false, true, *allow_dropped).await?,
             upd::cli::GitlabOrgCommand::Plan => run_gitlab_org_plan(&cli).await?,
+            upd::cli::GitlabOrgCommand::Summary { plan, report } => {
+                run_gitlab_org_summary(&cli, plan, report).await?
+            }
             step => run_gitlab_org_step(&cli, step).await?,
         },
         Some(Command::Schema) => {
@@ -1973,16 +1976,6 @@ async fn run_gitlab(cli: &Cli) -> Result<()> {
             .map(|lanes| (lanes, settings)),
         Err(error) => Err(error),
     };
-    let print_error = |error: &upd::gitlab::Error| {
-        eprintln!(
-            "{}",
-            serde_json::json!({"error": {
-                "kind": error.kind(),
-                "message": error.message(),
-                "exit_code": error.exit_code(),
-            }})
-        );
-    };
     match result {
         // Without a major lane the output is the ordinary lane's alone.
         Ok((
@@ -2003,10 +1996,7 @@ async fn run_gitlab(cli: &Cli) -> Result<()> {
                 }
                 Ok(())
             }
-            Err(error) => {
-                print_error(&error);
-                std::process::exit(error.exit_code());
-            }
+            Err(error) => exit_gitlab_error(&error),
         },
         Ok((lanes, settings)) => {
             if effective_json_mode(cli) {
@@ -2018,16 +2008,26 @@ async fn run_gitlab(cli: &Cli) -> Result<()> {
                 println!("{}", lanes.render_text(&settings));
             }
             if let Some(error) = lanes.failure() {
-                print_error(error);
-                std::process::exit(error.exit_code());
+                exit_gitlab_error(error);
             }
             Ok(())
         }
-        Err(error) => {
-            print_error(&error);
-            std::process::exit(error.exit_code());
-        }
+        Err(error) => exit_gitlab_error(&error),
     }
+}
+
+/// Reports why a GitLab command could not do its work, and exits with the
+/// error's status.
+fn exit_gitlab_error(error: &upd::gitlab::Error) -> ! {
+    eprintln!(
+        "{}",
+        serde_json::json!({"error": {
+            "kind": error.kind(),
+            "message": error.message(),
+            "exit_code": error.exit_code(),
+        }})
+    );
+    std::process::exit(error.exit_code())
 }
 
 /// Runs one lock mode job of an organization run for one project lane.
@@ -2048,8 +2048,11 @@ async fn run_gitlab_org_step(cli: &Cli, command: &upd::cli::GitlabOrgCommand) ->
             ));
         }
         match command {
-            GitlabOrgCommand::Run { .. } | GitlabOrgCommand::Onboard { .. } | GitlabOrgCommand::Plan => {
-                unreachable!("gitlab org run and plan are dispatched separately")
+            GitlabOrgCommand::Run { .. }
+            | GitlabOrgCommand::Onboard { .. }
+            | GitlabOrgCommand::Plan
+            | GitlabOrgCommand::Summary { .. } => {
+                unreachable!("only the jobs of one project lane are dispatched here")
             }
             GitlabOrgCommand::Prepare(args) => {
                 let settings = org::OrgSettings::from_env(false)?;
@@ -2092,17 +2095,7 @@ async fn run_gitlab_org_step(cli: &Cli, command: &upd::cli::GitlabOrgCommand) ->
             }
             Ok(())
         }
-        Err(error) => {
-            eprintln!(
-                "{}",
-                serde_json::json!({"error": {
-                    "kind": error.kind(),
-                    "message": error.message(),
-                    "exit_code": error.exit_code(),
-                }})
-            );
-            std::process::exit(error.exit_code());
-        }
+        Err(error) => exit_gitlab_error(&error),
     }
 }
 
@@ -2126,17 +2119,39 @@ async fn run_gitlab_org_plan(cli: &Cli) -> Result<()> {
             }
             Ok(())
         }
-        Err(error) => {
-            eprintln!(
-                "{}",
-                serde_json::json!({"error": {
-                    "kind": error.kind(),
-                    "message": error.message(),
-                    "exit_code": error.exit_code(),
-                }})
-            );
-            std::process::exit(error.exit_code());
+        Err(error) => exit_gitlab_error(&error),
+    }
+}
+
+/// Sums up a lock pipeline whose project jobs may fail, and decides its
+/// result.
+async fn run_gitlab_org_summary(
+    cli: &Cli,
+    plan: &std::path::Path,
+    report: &std::path::Path,
+) -> Result<()> {
+    use upd::gitlab::{org, summary};
+
+    init_tls(cli)?;
+    let result = async {
+        let settings = org::OrgSettings::from_env(cli.dry_run)?;
+        summary::summary(&settings, plan, report).await
+    }
+    .await;
+    match result {
+        Ok(summary) => {
+            if effective_json_mode(cli) {
+                eprintln!("{}", summary.render_text());
+                println!("{}", serde_json::to_string_pretty(&summary.to_json())?);
+            } else {
+                println!("{}", summary.render_text());
+            }
+            if summary.is_failure() {
+                std::process::exit(2);
+            }
+            Ok(())
         }
+        Err(error) => exit_gitlab_error(&error),
     }
 }
 
@@ -2150,8 +2165,13 @@ async fn run_gitlab_org(
     use upd::gitlab::org;
 
     init_tls(cli)?;
+    let mut max_failed_projects = 0;
     let result = match org::OrgSettings::from_env(cli.dry_run) {
         Ok(mut settings) => {
+            // Onboarding is not a scheduled run: each failure needs an answer.
+            if !onboard {
+                max_failed_projects = settings.max_failed_projects;
+            }
             settings.projects = projects.to_vec();
             settings.assume_opted_in = assume_opted_in;
             settings.preview_config = cli.config.clone();
@@ -2170,22 +2190,19 @@ async fn run_gitlab_org(
             } else {
                 println!("{}", report.render_text());
             }
-            if report.failures() > 0 {
+            let failures = report.failures();
+            if failures > max_failed_projects {
                 std::process::exit(2);
+            }
+            if failures > 0 {
+                eprintln!(
+                    "{failures} failed {}; UPD_MAX_FAILED_PROJECTS allows {max_failed_projects}, so the run passes.",
+                    if failures == 1 { "project" } else { "projects" }
+                );
             }
             Ok(())
         }
-        Err(error) => {
-            eprintln!(
-                "{}",
-                serde_json::json!({"error": {
-                    "kind": error.kind(),
-                    "message": error.message(),
-                    "exit_code": error.exit_code(),
-                }})
-            );
-            std::process::exit(error.exit_code());
-        }
+        Err(error) => exit_gitlab_error(&error),
     }
 }
 

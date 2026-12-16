@@ -70,6 +70,8 @@ pub struct OrgSettings {
     pub major_branch: String,
     pub major_commit_message: String,
     pub concurrency: usize,
+    /// How many projects may fail before the run counts as failed.
+    pub max_failed_projects: usize,
     pub exclude: Vec<(String, GlobMatcher)>,
     pub updater: PathBuf,
     pub dry_run: bool,
@@ -179,6 +181,14 @@ impl OrgSettings {
                         "UPD_CONCURRENCY must be a whole number from 1 to {MAX_CONCURRENCY}"
                     ))
                 })?,
+        };
+        let max_failed_projects = match value("UPD_MAX_FAILED_PROJECTS") {
+            None => 0,
+            Some(text) => text.parse::<usize>().map_err(|_| {
+                Error::Input(format!(
+                    "UPD_MAX_FAILED_PROJECTS must be a whole number of 0 or more, not '{text}'"
+                ))
+            })?,
         };
         let min_age_floor = optional("UPD_MIN_AGE", "");
         if !min_age_floor.is_empty() {
@@ -291,6 +301,7 @@ impl OrgSettings {
                 "chore(deps): update major dependencies with upd",
             ),
             concurrency,
+            max_failed_projects,
             exclude,
             updater,
             dry_run,
@@ -569,6 +580,42 @@ impl ProjectReport {
         matches!(self.state, State::Failed(_) | State::ConfigInvalid { .. })
             || matches!(self.major, Some(Err(_)))
     }
+}
+
+/// A project lane that a run's report says needs attention.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ReportedFailure {
+    pub id: u64,
+    pub path: String,
+    pub lane: Lane,
+    pub message: String,
+}
+
+/// The lanes that make a project count as failed in `report`, the JSON of a
+/// `gitlab org run`, or `None` when it is not such a report.
+pub(super) fn reported_failures(report: &Value) -> Option<Vec<ReportedFailure>> {
+    let mut failures = Vec::new();
+    for project in report["projects"].as_array()? {
+        let (id, path) = (project["id"].as_u64()?, project["path"].as_str()?);
+        let ordinary = match project["state"].as_str()? {
+            "failed" => Some(&project["error"]["message"]),
+            "config_invalid" => Some(&project["message"]),
+            _ => None,
+        };
+        let major = (project["major"]["outcome"] == "failed")
+            .then(|| &project["major"]["error"]["message"]);
+        for (lane, message) in [(Lane::Ordinary, ordinary), (Lane::Major, major)] {
+            if let Some(message) = message {
+                failures.push(ReportedFailure {
+                    id,
+                    path: path.to_string(),
+                    lane,
+                    message: message.as_str()?.to_string(),
+                });
+            }
+        }
+    }
+    Some(failures)
 }
 
 /// Everything an organization run did, in project-id order.
@@ -1491,6 +1538,80 @@ mod tests {
             settings.major_commit_message,
             "chore(deps): update major dependencies with upd"
         );
+    }
+
+    #[test]
+    fn the_failure_limit_is_a_whole_number_and_zero_unless_set() {
+        assert_eq!(settings(&[]).unwrap().max_failed_projects, 0);
+        let limit = |text| settings(&[("UPD_MAX_FAILED_PROJECTS", text)]);
+        assert_eq!(limit("3").unwrap().max_failed_projects, 3);
+        for text in ["-1", "1.5", "10%", "many"] {
+            let error = limit(text).unwrap_err();
+            assert_eq!(error.exit_code(), 4, "{text}");
+            assert!(
+                error.message().contains("UPD_MAX_FAILED_PROJECTS"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_report_read_back_names_the_projects_the_run_counts_as_failed() {
+        let project = |id, state, major| ProjectReport {
+            id,
+            path: format!("acme/p{id}"),
+            state,
+            update_report: None,
+            major_update_report: None,
+            major,
+            remediation: None,
+            lockfiles: None,
+        };
+        let boom = |message: &str| Error::Network(message.to_string());
+        let report = Report {
+            onboard: false,
+            group: "acme".to_string(),
+            branch: "deps".to_string(),
+            major_branch: Some("deps-major".to_string()),
+            dry_run: false,
+            shard: None,
+            projects: vec![
+                project(1, State::Skipped("archived"), None),
+                project(2, State::Failed(boom("ordinary")), Some(Err(boom("major")))),
+                project(
+                    3,
+                    State::ConfigInvalid {
+                        config: ".updrc.toml".to_string(),
+                        message: "bad".to_string(),
+                    },
+                    None,
+                ),
+                project(
+                    4,
+                    State::Processed(Outcome::Clean),
+                    Some(Err(boom("major"))),
+                ),
+                project(5, State::Processed(Outcome::Clean), None),
+            ],
+        };
+        let read = reported_failures(&report.to_json()).unwrap();
+        let named: Vec<(u64, Lane, &str)> = read
+            .iter()
+            .map(|failure| (failure.id, failure.lane, failure.message.as_str()))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                (2, Lane::Ordinary, "ordinary"),
+                (2, Lane::Major, "major"),
+                (3, Lane::Ordinary, "bad"),
+                (4, Lane::Major, "major"),
+            ]
+        );
+        let projects: BTreeSet<u64> = read.iter().map(|failure| failure.id).collect();
+        assert_eq!(projects.len(), report.failures());
+        assert_eq!(reported_failures(&json!({"projects": "none"})), None);
+        assert_eq!(reported_failures(&json!({})), None);
     }
 
     #[test]

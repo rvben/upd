@@ -16,6 +16,7 @@ pub mod present;
 pub mod run;
 pub mod sources;
 pub mod split;
+pub mod summary;
 
 use std::fmt;
 

@@ -565,7 +565,14 @@ impl Respond for JobApi {
                 let listed: Vec<Value> = jobs
                     .iter()
                     .filter(|job| job.pipeline == segments[6])
-                    .map(|job| json!({"id": job.id, "name": job.name, "status": job.status}))
+                    .map(|job| {
+                        json!({
+                            "id": job.id,
+                            "name": job.name,
+                            "status": job.status,
+                            "web_url": format!("https://gitlab.example.test/jobs/{}", job.name),
+                        })
+                    })
                     .collect();
                 ResponseTemplate::new(200)
                     .set_body_json(listed)
@@ -3211,8 +3218,10 @@ struct ChildJob {
 }
 
 /// Runs an organization job in lock mode as the template does, then every
-/// job of the child pipeline it writes, as GitLab would: in `needs` order,
-/// each in a fresh directory holding only the artifacts it needs, with the
+/// job of the child pipeline it writes, as GitLab would: in `needs` order (a
+/// job without `needs` after every job of the stage before its own), starting
+/// a job once the jobs it needs succeeded or were allowed to fail, each in a
+/// fresh directory holding only the artifacts it needs, with the
 /// child's variables and its own, and the token only in jobs that declare
 /// the environment it is scoped to. Returns the plan report, the child
 /// pipeline and each job's outcome.
@@ -3278,23 +3287,37 @@ fn run_lock_pipeline(
         .iter()
         .filter(|(name, _)| *name != "variables")
         .collect();
+    let stage = |job: &Value| match job["stage"].as_str() {
+        None => 0,
+        Some(".post") => 1,
+        Some(other) => panic!("the child pipeline declares no stage {other}"),
+    };
     let mut done: HashMap<String, ChildJob> = HashMap::new();
     while done.len() < jobs.len() {
         let ready = jobs
             .iter()
             .find(|(name, job)| {
                 !done.contains_key(*name)
-                    && job["needs"].as_array().unwrap().iter().all(|need| {
-                        need.get("pipeline").is_some()
-                            || done.contains_key(need["job"].as_str().unwrap())
-                    })
+                    && match job["needs"].as_array() {
+                        Some(needs) => needs.iter().all(|need| {
+                            need.get("pipeline").is_some()
+                                || done.contains_key(need["job"].as_str().unwrap())
+                        }),
+                        None => jobs.iter().all(|(other, earlier)| {
+                            stage(earlier) >= stage(job) || done.contains_key(*other)
+                        }),
+                    }
             })
             .unwrap_or_else(|| panic!("no job can start; done: {:?}", done.keys()));
         let (name, job) = (ready.0.clone(), ready.1);
         let dir = org.temp.path().join("child").join(&name);
         fs::create_dir_all(&dir).unwrap();
         let mut dotenv: Vec<(String, String)> = Vec::new();
-        for need in job["needs"].as_array().unwrap() {
+        if job.get("needs").is_none() {
+            // It would take the artifacts of every earlier job.
+            assert_eq!(job["dependencies"], json!([]), "{name}");
+        }
+        for need in job["needs"].as_array().into_iter().flatten() {
             if need.get("pipeline").is_some() {
                 assert_eq!(need["pipeline"], PIPELINE, "{name}");
                 assert_eq!(need["job"], "upd-organization-update", "{name}");
@@ -3302,13 +3325,19 @@ fn run_lock_pipeline(
                 continue;
             }
             let needed = need["job"].as_str().unwrap();
-            // A failed job's artifacts cannot be fetched.
-            let failed = &done[needed];
-            assert_eq!(
-                failed.code, 0,
+            let outcome = &done[needed];
+            assert!(
+                outcome.code == 0
+                    || pipeline[needed]["allow_failure"] == true
+                    || job["when"] == "always",
                 "{name} needs {needed}, which failed:\n{}\n{}",
-                failed.stdout, failed.stderr
+                outcome.stdout,
+                outcome.stderr
             );
+            // A failed job uploads its artifacts only when told to.
+            if outcome.code != 0 && pipeline[needed]["artifacts"]["when"] != "always" {
+                continue;
+            }
             // The job waits for the jobs it needs either way; it takes
             // their artifacts, unpacked over its directory, and the
             // variables of their dotenv reports unless `artifacts` is false.
@@ -3381,7 +3410,7 @@ fn run_lock_pipeline(
         }
         let mut script: Vec<String> = vec!["set -eo pipefail".to_string()];
         for part in ["before_script", "script"] {
-            for line in job[part].as_array().unwrap() {
+            for line in job[part].as_array().into_iter().flatten() {
                 script.push(line.as_str().unwrap().to_string());
             }
         }
@@ -3620,6 +3649,163 @@ async fn publish_takes_nothing_the_lock_job_uploads_but_its_result() {
             .expect("the lock job's lockfile was published");
         assert!(lock.contains("version = \"1.1.0\""), "{lock}");
     }
+}
+
+/// One project fails in each place a project can: its prepare job, its
+/// publish job and organization-run. The fourth is published all the same,
+/// and only the summary decides whether the pipeline passes.
+#[tokio::test]
+async fn allowed_failures_leave_the_result_to_the_summary() {
+    for (limit, expected) in [("3", 0), ("2", 2)] {
+        let (mut org, toolbox) = Org::locking().await;
+        uv_project(&mut org, 81, "acme/python", LOCK_OPTED_IN, "uv");
+        uv_project(&mut org, 85, "acme/drift", LOCK_OPTED_IN, "uv-drift");
+        org.project(
+            92,
+            "acme/go",
+            &[
+                Entry::File(".updrc.toml", LOCK_OPTED_IN),
+                Entry::File("scenario.txt", "go"),
+                Entry::File(
+                    "go.mod",
+                    "module example.test/app\n\nrequire example.test/example v1.0.0\n",
+                ),
+                Entry::File("go.sum", "example.test/example v1.0.0 h1:AAAA=\n"),
+            ],
+        );
+        org.project(
+            93,
+            "acme/broken",
+            &[Entry::File(
+                ".updrc.toml",
+                "[automation]\ndependency_update = true\n",
+            )],
+        );
+        org.serve().await;
+
+        let (plan, pipeline, jobs) = run_lock_pipeline(
+            &org,
+            &toolbox,
+            &[
+                ("group", "acme"),
+                ("lock", "true"),
+                ("lock_runner_tags", "upd-lock"),
+                ("max_failed_projects", limit),
+            ],
+            &[],
+            &[],
+        );
+
+        assert_eq!(plan["counts"]["jobs"], jobs.len(), "{plan:#}");
+        for (name, job) in &jobs {
+            let lock = name.starts_with("lock-") || name == "projects-finished";
+            assert_eq!(job.held_token, !lock, "{name}");
+        }
+        for (name, code) in [
+            ("prepare-92", 2),
+            ("publish-85", 2),
+            ("publish-81", 0),
+            // Its one failure is within the limit.
+            ("organization-run", 0),
+            ("projects-finished", 0),
+            ("organization-summary", expected),
+        ] {
+            let job = &jobs[name];
+            assert_eq!(
+                job.code, code,
+                "{limit} {name}\n{}\n{}",
+                job.stdout, job.stderr
+            );
+        }
+        // Nothing may fail the pipeline but the two jobs that always pass on
+        // a sound run, whatever the projects did.
+        for (name, job) in pipeline.as_object().unwrap() {
+            let decides = ["projects-finished", "organization-summary", "variables"];
+            assert_eq!(
+                job["allow_failure"] == true,
+                !decides.contains(&name.as_str()),
+                "{name}"
+            );
+        }
+        for name in ["lock-92", "publish-92"] {
+            assert_ne!(jobs[name].code, 0, "{name} has nothing to work on");
+        }
+        assert!(org.file_on(81, BRANCH, "uv.lock").is_some());
+        assert_eq!(org.file_on(85, BRANCH, "uv.lock"), None);
+        assert_eq!(org.file_on(92, BRANCH, "go.mod"), None);
+
+        let summary: Value = serde_json::from_str(
+            &fs::read_to_string(
+                org.temp
+                    .path()
+                    .join("child/organization-summary/.upd-ci/upd-org-summary.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            summary["counts"],
+            json!({"projects": 4, "failed": 3}),
+            "{summary:#}"
+        );
+        assert!(summary.get("run_error").is_none(), "{summary:#}");
+        let failed: Vec<(&str, &str)> = summary["failed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|project| {
+                let failures = project["failures"].as_array().unwrap();
+                assert_eq!(failures.len(), 1, "{summary:#}");
+                (
+                    project["path"].as_str().unwrap(),
+                    failures[0]["job"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            failed,
+            [
+                ("acme/drift", "publish-85"),
+                ("acme/go", "prepare-92"),
+                ("acme/broken", "organization-run"),
+            ]
+        );
+        // The job log names them too.
+        let log = &jobs["organization-summary"].stderr;
+        assert!(
+            log.contains(
+                "acme/go: prepare-92 failed: https://gitlab.example.test/jobs/prepare-92\n"
+            ),
+            "{log}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_run_passes_with_as_many_failed_projects_as_allowed() {
+    let mut org = Org::new().await;
+    org.project(11, "acme/app", &[Entry::File(".updrc.toml", OPTED_IN)]);
+    org.project(
+        14,
+        "acme/broken",
+        &[Entry::File(
+            ".updrc.toml",
+            "[automation]\ndependency_update = true\n",
+        )],
+    );
+    org.serve().await;
+
+    let (code, report, stderr) = org.run(&[("UPD_MAX_FAILED_PROJECTS", "0")], &[]);
+    assert_eq!(code, 2, "{stderr}");
+    assert_eq!(report["counts"]["config_invalid"], 1, "{report:#}");
+
+    let (code, report, stderr) = org.run(&[("UPD_MAX_FAILED_PROJECTS", "1")], &[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(report["counts"]["config_invalid"], 1, "{report:#}");
+    assert!(
+        stderr.contains("1 failed project; UPD_MAX_FAILED_PROJECTS allows 1"),
+        "{stderr}"
+    );
 }
 
 #[tokio::test]

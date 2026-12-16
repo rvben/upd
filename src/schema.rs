@@ -423,7 +423,7 @@ fn build_schema() -> Value {
             },
             {
                 "name": "gitlab org run",
-                "description": "Run the GitLab dependency update for every project in a group that opted in, from one central CI job. Lists the group's projects (subgroups included), skips (with reason) the central project itself, projects matching UPD_EXCLUDE, and archived, pending-deletion, empty, repository-disabled and branchless projects, and processes a project only when the configuration file on its default branch commit sets [automation] dependency_updates = true; each such project then gets the same rolling branch and merge request as gitlab run. Auto-merge is enabled only when both UPD_AUTO_MERGE and the project's [automation] auto_merge allow it. The ecosystem nix is always left out, and cannot be selected through UPD_LANGS. Configured by the environment: requires UPD_GITLAB_TOKEN, CI_SERVER_URL and UPD_GROUP; reads CI_API_V4_URL, CI_PROJECT_ID (the central project, which is skipped), UPD_EXCLUDE (space-separated path globs), UPD_LANGS, UPD_MIN_AGE (a floor under each project's configured cooldown), UPD_MAX_BUMP, UPD_BRANCH, UPD_COMMIT_MESSAGE, UPD_GIT_NAME, UPD_GIT_EMAIL, UPD_AUTO_MERGE, UPD_IGNORE_APPROVALS, UPD_MAJOR_MR, UPD_MAJOR_BRANCH, UPD_MAJOR_COMMIT_MESSAGE, UPD_CONCURRENCY (1 to 16, default 4), UPD_SHARD (k/n: only the projects whose id modulo n is k-1, so n jobs with shards 1/n to n/n cover the group once) and UPD_LOCK_HANDED_OFF (comma-separated ids the lock pipeline gave to their own jobs, skipped with reason handed_off; set by gitlab org plan's child pipeline and needs UPD_LOCK=true). A project gets the gitlab run major lane only when both UPD_MAJOR_MR and the project's [automation] major_mr allow it; the lane runs even when the project's ordinary lane failed. The token is never passed to the updater. A project that fails is reported and the others still run; the command then exits 2. With --dry-run nothing is pushed and nothing is written to GitLab. Progress goes to stderr, and in JSON mode a one-line summary is written to stderr before the report",
+                "description": "Run the GitLab dependency update for every project in a group that opted in, from one central CI job. Lists the group's projects (subgroups included), skips (with reason) the central project itself, projects matching UPD_EXCLUDE, and archived, pending-deletion, empty, repository-disabled and branchless projects, and processes a project only when the configuration file on its default branch commit sets [automation] dependency_updates = true; each such project then gets the same rolling branch and merge request as gitlab run. Auto-merge is enabled only when both UPD_AUTO_MERGE and the project's [automation] auto_merge allow it. The ecosystem nix is always left out, and cannot be selected through UPD_LANGS. Configured by the environment: requires UPD_GITLAB_TOKEN, CI_SERVER_URL and UPD_GROUP; reads CI_API_V4_URL, CI_PROJECT_ID (the central project, which is skipped), UPD_EXCLUDE (space-separated path globs), UPD_LANGS, UPD_MIN_AGE (a floor under each project's configured cooldown), UPD_MAX_BUMP, UPD_BRANCH, UPD_COMMIT_MESSAGE, UPD_GIT_NAME, UPD_GIT_EMAIL, UPD_AUTO_MERGE, UPD_IGNORE_APPROVALS, UPD_MAJOR_MR, UPD_MAJOR_BRANCH, UPD_MAJOR_COMMIT_MESSAGE, UPD_CONCURRENCY (1 to 16, default 4), UPD_MAX_FAILED_PROJECTS (how many projects may fail before the command exits 2, default 0), UPD_SHARD (k/n: only the projects whose id modulo n is k-1, so n jobs with shards 1/n to n/n cover the group once) and UPD_LOCK_HANDED_OFF (comma-separated ids the lock pipeline gave to their own jobs, skipped with reason handed_off; set by gitlab org plan's child pipeline and needs UPD_LOCK=true). A project gets the gitlab run major lane only when both UPD_MAJOR_MR and the project's [automation] major_mr allow it; the lane runs even when the project's ordinary lane failed. The token is never passed to the updater. A project that fails is reported and the others still run; the command then exits 2, unless no more than UPD_MAX_FAILED_PROJECTS projects failed. With --dry-run nothing is pushed and nothing is written to GitLab. Progress goes to stderr, and in JSON mode a one-line summary is written to stderr before the report",
                 "effects": "non_idempotent",
                 "mutating": true,
                 "cardinality": "single",
@@ -438,8 +438,8 @@ fn build_schema() -> Value {
                     {"name": "dry_run", "type": "boolean", "description": "Whether the run was a dry run"},
                     {"name": "shard", "type": "string", "description": "Present only with UPD_SHARD set: the shard this run covered, as k/n"},
                     {"name": "major_branch", "type": "string", "description": "Present only with the major lane enabled: the major lane's rolling branch in every project"},
-                    {"name": "counts", "type": "object", "description": "Number of projects listed (projects) and in each state (skipped, not_opted_in, config_invalid, processed, deferred, failed). With the major lane enabled, also major_failed: projects whose major lane failed, which make the command exit 2"},
-                    {"name": "projects", "type": "array", "items": {"type": "object"}, "description": "One entry per listed project with id, path and state. skipped carries reason (central_project, excluded, handed_off, archived, pending_deletion, repository_disabled, empty_repository or no_default_branch); deferred carries reason (in a lock run, a project that consented to lock = true after gitlab org plan planned the run: the next run gives it lock jobs) and not_opted_in carries reason; config_invalid carries config (the file) and message; processed carries the gitlab run outcome fields (outcome, merge_request, ...); failed carries error with kind, message and exit_code; migration refusals also carry error.diagnostics (full path/classification/explanation records) and error.blocking (blocking setting paths). config_invalid and failed entries make the command exit 2. A project whose major lane ran also carries major: that lane's gitlab run result, without command, including outcome \"failed\" with its error. A project that opted in also carries security_remediation: enabled (whether its ordinary lane applies security fixes, which needs both the organization and the project to allow them) and, when false, reason (the side that did not)"}
+                    {"name": "counts", "type": "object", "description": "Number of projects listed (projects) and in each state (skipped, not_opted_in, config_invalid, processed, deferred, failed). With the major lane enabled, also major_failed: projects whose major lane failed, which count against UPD_MAX_FAILED_PROJECTS like failed ones"},
+                    {"name": "projects", "type": "array", "items": {"type": "object"}, "description": "One entry per listed project with id, path and state. skipped carries reason (central_project, excluded, handed_off, archived, pending_deletion, repository_disabled, empty_repository or no_default_branch); deferred carries reason (in a lock run, a project that consented to lock = true after gitlab org plan planned the run: the next run gives it lock jobs) and not_opted_in carries reason; config_invalid carries config (the file) and message; processed carries the gitlab run outcome fields (outcome, merge_request, ...); failed carries error with kind, message and exit_code; migration refusals also carry error.diagnostics (full path/classification/explanation records) and error.blocking (blocking setting paths). config_invalid and failed entries make the command exit 2 once there are more than UPD_MAX_FAILED_PROJECTS. A project whose major lane ran also carries major: that lane's gitlab run result, without command, including outcome \"failed\" with its error. A project that opted in also carries security_remediation: enabled (whether its ordinary lane applies security fixes, which needs both the organization and the project to allow them) and, when false, reason (the side that did not)"}
                 ]
             },
             {
@@ -455,7 +455,7 @@ fn build_schema() -> Value {
                     {"name": "dry_run", "type": "boolean", "description": "Whether the child pipeline is a dry run"},
                     {"name": "shard", "type": "string", "description": "Present only with UPD_SHARD set: the shard planned, as k/n"},
                     {"name": "pipeline", "type": "string", "description": "The child pipeline file, .upd-ci/upd-lock-pipeline.yml"},
-                    {"name": "counts", "type": "object", "description": "projects (listed in the group or shard), handed_off (projects given lock jobs), lanes (their lanes), jobs (child pipeline jobs: three per lane and organization-run) and unplanned"},
+                    {"name": "counts", "type": "object", "description": "projects (listed in the group or shard), handed_off (projects given lock jobs), lanes (their lanes), jobs (child pipeline jobs: three per lane and organization-run, plus projects-finished and organization-summary when UPD_MAX_FAILED_PROJECTS is above 0) and unplanned"},
                     {"name": "handed_off", "type": "array", "items": {"type": "object"}, "description": "One entry per project given lock jobs, with id, path and lanes (ordinary, and major when that lane runs)"},
                     {"name": "unplanned", "type": "array", "items": {"type": "object"}, "description": "One entry per project whose opt-in could not be read, with id, path and error (kind, message and exit_code); organization-run handles it"}
                 ],
@@ -535,6 +535,26 @@ fn build_schema() -> Value {
                 "example": {"args": ["gitlab", "org", "publish", "--project", "42", "--dir", "upd-work", "--lock-job", "lock-42"]}
             },
             {
+                "name": "gitlab org summary",
+                "description": "Lock mode, last job of a child pipeline planned with UPD_MAX_FAILED_PROJECTS above 0, whose other jobs may fail without failing it. Reads the projects given lock jobs from the plan report, lists this pipeline's jobs (CI_PIPELINE_ID in CI_PROJECT_ID) with UPD_GITLAB_TOKEN, and adds the projects the organization-run report names as failed. Exits 2 when more than UPD_MAX_FAILED_PROJECTS projects failed. Exits 2 whatever the limit when the run itself is broken: organization-run did not finish, left no readable report, or failed without naming a failed project; run_error then says which. Configured by the environment as gitlab org run is. In JSON mode the text form is written to stderr before the report",
+                "effects": "read_only",
+                "mutating": false,
+                "cardinality": "single",
+                "args": [
+                    {"name": "--plan", "description": "The JSON report gitlab org plan wrote for this pipeline", "type": "path", "required": true},
+                    {"name": "--report", "description": "The JSON report gitlab org run wrote in this pipeline; a missing one is reported as run_error", "type": "path", "required": true}
+                ],
+                "output_fields": [
+                    {"name": "command", "type": "string", "description": "Always \"gitlab org summary\""},
+                    {"name": "group", "type": "string", "description": "The group the run covered"},
+                    {"name": "max_failed_projects", "type": "integer", "description": "How many projects may fail before the command exits 2"},
+                    {"name": "counts", "type": "object", "description": "projects (listed in the group or shard) and failed (projects with at least one failure, however many of their jobs failed)"},
+                    {"name": "failed", "type": "array", "items": {"type": "object"}, "description": "One entry per failed project with id, path and failures: per failed lane, lane (ordinary or major), job (the lane's first job that did not succeed, or organization-run), status (that job's GitLab status, missing when the pipeline has no such job, or failed for organization-run), url (the job's page, when GitLab gives one) and, for organization-run, message"},
+                    {"name": "run_error", "type": "string", "description": "Present only when the run itself is broken: why"}
+                ],
+                "example": {"args": ["gitlab", "org", "summary", "--plan", ".upd-ci/upd-org-plan.json", "--report", ".upd-ci/upd-org-report.json", "--output", "json"]}
+            },
+            {
                 "name": "capabilities",
                 "description": "Describe offline-safe CLI capabilities",
                 "effects": "read_only",
@@ -598,13 +618,13 @@ fn build_schema() -> Value {
             },
             {
                 "kind": "refused",
-                "description": "gitlab run, gitlab org run: GitLab or the repository is in a state the run will not act on (more than one open merge request for the branch, or a response that does not identify a merge request). gitlab org prepare, lock-worker and publish: the job will not act on its input (a project outside UPD_GROUP, a lockfile lock mode does not support, the token in the lock job, work without this pipeline's seal, or a lock job change publish does not admit); nothing was published",
+                "description": "gitlab run, gitlab org run: GitLab or the repository is in a state the run will not act on (more than one open merge request for the branch, or a response that does not identify a merge request). gitlab org prepare, lock-worker and publish: the job will not act on its input (a project outside UPD_GROUP, a lockfile lock mode does not support, the token in the lock job, work without this pipeline's seal, or a lock job change publish does not admit); nothing was published. gitlab org summary: --plan is not a report of gitlab org plan",
                 "exit_code": 2,
                 "retryable": false
             },
             {
                 "kind": "api_error",
-                "description": "gitlab run, gitlab org run, gitlab org plan, gitlab org prepare, gitlab org publish: the GitLab API rejected a request (a 4xx other than 429, e.g. an invalid or under-scoped token)",
+                "description": "gitlab run, gitlab org run, gitlab org plan, gitlab org prepare, gitlab org publish, gitlab org summary: the GitLab API rejected a request (a 4xx other than 429, e.g. an invalid or under-scoped token)",
                 "exit_code": 2,
                 "retryable": false
             },
@@ -887,6 +907,7 @@ mod tests {
                 path: "acme/b".to_string(),
                 error: Error::Network("timed out".to_string()),
             }],
+            summarized: false,
         };
         let mut written: Vec<String> = plan
             .to_json()
@@ -895,6 +916,27 @@ mod tests {
             .keys()
             .cloned()
             .collect();
+        let mut declared = output_field_names(command);
+        written.sort();
+        declared.sort();
+        assert_eq!(declared, written);
+    }
+
+    #[test]
+    fn schema_declares_the_summary_output_it_writes() {
+        use crate::gitlab::summary::Summary;
+
+        let s = build_schema();
+        let command = find_command(&s, "gitlab org summary");
+        let summary = Summary {
+            group: "acme".to_string(),
+            projects: 2,
+            max_failed_projects: 1,
+            failed: Vec::new(),
+            run_error: Some("organization-run did not finish".to_string()),
+        };
+        let written = summary.to_json();
+        let mut written: Vec<String> = written.as_object().unwrap().keys().cloned().collect();
         let mut declared = output_field_names(command);
         written.sort();
         declared.sort();

@@ -606,6 +606,7 @@ release: `upd_version` must name a release that provides `upd gitlab org run`.
 | `security_remediation` | `true` | Apply [security fixes](#security-fixes) in projects that also set `security_remediation = true`; `false` turns them off everywhere |
 | `major_branch`, `major_commit_message` | as above | Rolling branch and generated commit message of the major merge request in every project |
 | `concurrency` | `4` | Projects processed at the same time (1 to 16) |
+| `max_failed_projects` | `0` | How many projects may fail before the pipeline does; see [Letting some projects fail](#letting-some-projects-fail) |
 | `dry_run` | `false` | Report what each project would get without pushing or writing to GitLab |
 | `environment` | `upd-organization` | Environment the token variable is scoped to; only jobs that need the token declare it |
 | `lock` | `false` | Regenerate lockfiles in [lock jobs that hold no token](#lockfiles-in-organization-mode), in projects that also set `lock = true` |
@@ -759,8 +760,9 @@ The lock job also keeps the updater's JSON reports, whether it passes or fails,
 in its artifact archive: `reports/prepare/` holds the reports of the `prepare`
 job and `reports/lock/` its own. The `prepare` reports reach the archive through
 the lock job, which runs repository code, so read them as that project's
-account of its run. A `prepare` job that fails starts no lock job; its log is
-then the record.
+account of its run. When a `prepare` job fails, its log is the record: the lane's
+other two jobs do not start, or, with `max_failed_projects` above 0, start and
+fail for lack of its work.
 
 When `publish` refuses a manifest because it differs from the planned edit, the
 error quotes the differing lines, the planned ones marked `-` and the lock
@@ -789,8 +791,8 @@ the lock job.
 - **A token scoped to the environment.** Give the `UPD_GITLAB_TOKEN` variable
   the environment scope named by the `environment` input (`upd-organization`
   by default). Only the organization job and the child's `organization-run`,
-  `prepare-*` and `publish-*` jobs declare that environment, so the lock jobs
-  never receive the token. A token left unscoped reaches the lock jobs, which
+  `prepare-*`, `publish-*` and `organization-summary` jobs declare that
+  environment, so the lock jobs never receive the token. A token left unscoped reaches the lock jobs, which
   then refuse to run: the misconfiguration fails every lock job instead of
   exposing the token.
 - **A central project that refuses job token pushes, and a token with the
@@ -837,7 +839,8 @@ visibility to **Only project members**, which keeps jobs in other projects out.
 #### Large groups
 
 GitLab refuses a pipeline with more jobs than the instance's limit, and a lock
-pipeline has three jobs per consenting project lane plus `organization-run`.
+pipeline has three jobs per consenting project lane plus `organization-run`,
+and two more with `max_failed_projects` above 0.
 The plan report (`.upd-ci/upd-org-plan.json`) counts them. To split a group,
 schedule the central pipeline several times with the `UPD_SHARD` variable set
 to `1/3`, `2/3` and `3/3`: each run plans and updates only the projects whose
@@ -863,6 +866,33 @@ With `major_mr` enabled, a project that also set `major_mr = true` gets a second
 line for its major lane. That lane runs even when the project's ordinary lane
 failed, and a failed major lane fails the job too; the report counts those
 projects separately as `major_failed`.
+
+#### Letting some projects fail
+
+By default one failed project fails the pipeline. In a large group that makes
+every scheduled run red, and a run that is itself broken looks the same. Set
+`max_failed_projects` (or the `UPD_MAX_FAILED_PROJECTS` variable) to the number
+of projects that may fail before the pipeline does. A project with several
+failed jobs or lanes counts once. An error that stops the whole run, such as an
+invalid token or a failed group listing, fails the pipeline whatever the limit.
+
+Without lock mode, the organization job passes while no more projects than that
+fail, and says in its log how many did.
+
+In lock mode, the child pipeline's project jobs and `organization-run` are then
+allowed to fail, so GitLab shows a run with failures as passed with warnings,
+and two more jobs run at the end:
+
+- `projects-finished` waits for every other job. It holds no token.
+- `organization-summary`, which holds the token, lists each failed project with
+  the first job that failed and a link to it, and fails the pipeline when there
+  are more of them than `max_failed_projects`. It also fails, whatever the
+  limit, when `organization-run` did not finish or left no readable report.
+  The same list is kept for one week as the `.upd-ci/upd-org-summary.json`
+  artifact (`gitlab org summary` in `upd schema`).
+
+After retrying a project's job, retry `organization-summary` too: it reports the
+pipeline as it was when it ran.
 
 The full JSON report, including each project's merge request URL or error, is
 kept for one week as the `.upd-ci/upd-org-report.json` artifact. Its shape is

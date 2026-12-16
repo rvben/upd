@@ -78,6 +78,10 @@ spec:
       description: Projects processed at the same time (1 to 16)
       type: number
       default: 4
+    max_failed_projects:
+      description: How many projects may fail before the pipeline fails; with lock and a number above 0, a summary job lists them and decides the result
+      type: number
+      default: 0
     dry_run:
       description: Report what each project would get without pushing or writing to GitLab
       type: boolean
@@ -148,6 +152,7 @@ spec:
     UPD_MAJOR_BRANCH: "$[[ inputs.major_branch ]]"
     UPD_MAJOR_COMMIT_MESSAGE: "$[[ inputs.major_commit_message ]]"
     UPD_CONCURRENCY: "$[[ inputs.concurrency ]]"
+    UPD_MAX_FAILED_PROJECTS: "$[[ inputs.max_failed_projects ]]"
     UPD_DRY_RUN: "$[[ inputs.dry_run ]]"
     UPD_LOCK: "$[[ inputs.lock ]]"
     UPD_ENVIRONMENT: "$[[ inputs.environment ]]"
