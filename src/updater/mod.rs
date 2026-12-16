@@ -2113,9 +2113,9 @@ async fn apply_cooldown_inner(
                     CooldownOutcome::Unchanged(latest.to_string())
                 },
                 Some(if policy.strict {
-                    strict_cooldown_note(ecosystem, "no trustworthy publication dates available")
+                    strict_cooldown_note(ecosystem, &no_trustworthy_dates(registry, package))
                 } else {
-                    no_publish_dates_note(ecosystem)
+                    no_publish_dates_note(registry, package)
                 }),
             );
         }
@@ -2224,9 +2224,9 @@ async fn apply_cooldown_inner(
                 CooldownOutcome::Unchanged(latest.to_string())
             },
             Some(if policy.strict {
-                strict_cooldown_note(ecosystem, "no trustworthy publication dates available")
+                strict_cooldown_note(ecosystem, &no_trustworthy_dates(registry, package))
             } else {
-                no_publish_dates_note(ecosystem)
+                no_publish_dates_note(registry, package)
             }),
         ),
     }
@@ -2299,7 +2299,7 @@ pub(crate) async fn apply_refresh_cooldown(
         ),
         None => (
             RefreshCooldown::Elapsed,
-            Some(no_publish_dates_note(ecosystem)),
+            Some(no_publish_dates_note(registry, package)),
         ),
     }
 }
@@ -2318,11 +2318,29 @@ fn lookup_failed_note(ecosystem: &str, error: &anyhow::Error) -> CooldownNote {
 
 /// The registry answered and holds no publish dates, whether by returning no
 /// versions at all or versions carrying no dates. Both are the same fact to a
-/// user and no retry changes either, so they read and deduplicate as one.
-fn no_publish_dates_note(ecosystem: &str) -> CooldownNote {
+/// user and no retry changes either, so they read and deduplicate as one. Two
+/// projects can use different indexes, so the indexes asked are part of the
+/// fact.
+fn no_publish_dates_note(registry: &dyn Registry, package: &str) -> CooldownNote {
+    let ecosystem = registry.name();
+    let sources = match registry.publish_date_sources(package) {
+        sources if sources.is_empty() => "the registry".to_string(),
+        sources => sources.join(" and "),
+    };
     CooldownNote {
-        key: format!("{ecosystem}:no-publish-dates"),
-        message: format!("cooldown unavailable for {ecosystem}"),
+        key: format!("{ecosystem}:no-publish-dates:{sources}"),
+        message: format!(
+            "cooldown unavailable for {ecosystem}: {sources} returned no publish dates"
+        ),
+    }
+}
+
+/// Why a strict policy found no date to judge. It asks only the index that
+/// resolved the package, which is known here when there is just one.
+fn no_trustworthy_dates(registry: &dyn Registry, package: &str) -> String {
+    match registry.publish_date_sources(package).as_slice() {
+        [source] => format!("no trustworthy publication dates available from {source}"),
+        _ => "no trustworthy publication dates available".to_string(),
     }
 }
 
@@ -5052,9 +5070,67 @@ mod cooldown_integration_tests {
 
         assert_eq!(
             notes,
-            vec!["cooldown unavailable for nuget".to_string()],
+            vec![
+                "cooldown unavailable for nuget: the registry returned no publish dates"
+                    .to_string()
+            ],
             "a registry holding no publish dates cannot support cooldown"
         );
+    }
+
+    /// The reason is only useful with the place to go and look, and an index
+    /// URL can carry a password.
+    #[tokio::test]
+    async fn an_index_without_publish_dates_is_named_without_its_credentials() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let now = Utc.with_ymd_and_hms(2026, 4, 22, 12, 0, 0).unwrap();
+        let server = MockServer::start().await;
+        Mock::given(path("/simple/requests/"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(
+                    r#"<a href="requests-2.31.0.tar.gz">requests-2.31.0.tar.gz</a>"#,
+                ),
+            )
+            .mount(&server)
+            .await;
+        let with_password = server.uri().replace("http://", "http://user:secret@");
+        for (strict, expected) in [
+            (
+                false,
+                format!(
+                    "cooldown unavailable for pypi: {} returned no publish dates",
+                    server.uri()
+                ),
+            ),
+            (
+                true,
+                format!(
+                    "strict cooldown held updates for pypi: no trustworthy publication dates available from {}",
+                    server.uri()
+                ),
+            ),
+        ] {
+            let policy = CooldownPolicy {
+                default: Duration::days(7),
+                per_ecosystem: HashMap::new(),
+                strict,
+                force_override: None,
+            };
+            let options = UpdateOptions::new(true, false).with_cooldown_policy(policy, now);
+            let (_, note) = apply_cooldown(
+                &crate::registry::PyPiRegistry::with_index_url(with_password.clone()),
+                "requests",
+                "2.28.0",
+                "2.31.0",
+                None,
+                false,
+                &options,
+            )
+            .await;
+            assert_eq!(note.unwrap().message, expected);
+        }
     }
 
     /// A lookup that failed never answered the question, so reporting it with
@@ -5072,8 +5148,8 @@ mod cooldown_integration_tests {
 
         assert_eq!(notes.len(), 1, "one failure, one note, got: {notes:?}");
         let note = &notes[0];
-        assert_ne!(
-            note, "cooldown unavailable for pypi",
+        assert!(
+            !note.contains("cooldown unavailable"),
             "a failed lookup must not read as a registry that cannot support cooldown"
         );
         assert!(

@@ -431,7 +431,106 @@ impl PyPiRegistry {
         }
     }
 
-    async fn fetch_package(&self, package: &str) -> Result<PackageResponse> {
+    fn upload_time(value: Option<&str>) -> Option<chrono::DateTime<chrono::Utc>> {
+        chrono::DateTime::parse_from_rfc3339(value?)
+            .ok()
+            .map(|time| time.with_timezone(&chrono::Utc))
+    }
+
+    /// Every release the legacy JSON API lists; none when the index does not
+    /// serve it.
+    async fn legacy_versions(&self, package: &str) -> Result<Vec<VersionMeta>> {
+        let normalized = package.to_lowercase().replace('_', "-");
+        let json_url = format!("{}/pypi/{}/json", self.index_url, normalized);
+        let response = self.get_with_retry(&json_url).await?;
+
+        let status = response.status();
+        if Self::not_served(status) {
+            return Ok(Vec::new());
+        }
+        if !status.is_success() {
+            return Err(anyhow!(http_error_message(
+                status,
+                "Package",
+                package,
+                Some(
+                    "For private PyPI, configure credentials in ~/.netrc or use UV_INDEX_URL with credentials."
+                )
+            )));
+        }
+
+        let data: PyPiResponse = response.json().await?;
+        let mut out = Vec::new();
+        for (version_str, files) in data.releases.iter() {
+            // A release whose files were all yanked or deleted installs
+            // nothing, so it is flagged the way a yanked release is: PyPI
+            // keeps the version key with an empty file list after deletion.
+            let all_yanked = files.iter().all(|f| f.yanked);
+            // `releases` deserialises into a HashMap, so file order is
+            // non-deterministic. Use the earliest upload timestamp across all
+            // files - that's when the version first became fetchable.
+            let published_at = files
+                .iter()
+                .filter_map(|f| Self::upload_time(f.upload_time_iso_8601.as_deref()))
+                .min();
+            let prerelease = !Self::is_stable_version(version_str);
+            out.push(VersionMeta {
+                version: version_str.clone(),
+                published_at,
+                yanked: all_yanked,
+                prerelease,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Every release the Simple API lists, or `None` when no file there
+    /// carries an upload time.
+    async fn dated_simple_versions(&self, package: &str) -> Result<Option<Vec<VersionMeta>>> {
+        let Some(data) = self.fetch_simple(package).await? else {
+            return Ok(None);
+        };
+        let normalized = package.to_lowercase().replace('_', "-");
+        let mut releases: HashMap<String, VersionMeta> = HashMap::new();
+        for file in data.files {
+            let Some(version) = Self::extract_version_from_filename(&file.filename, &normalized)
+            else {
+                continue;
+            };
+            let uploaded = Self::upload_time(file.uploaded_at.as_deref());
+            let prerelease = !Self::is_stable_version(&version);
+            let meta = releases
+                .entry(version.clone())
+                .or_insert_with(|| VersionMeta {
+                    version,
+                    published_at: None,
+                    yanked: true,
+                    prerelease,
+                });
+            // The first file to arrive made the release fetchable, and it
+            // stays installable while one file is not yanked.
+            meta.published_at = match (meta.published_at, uploaded) {
+                (Some(known), Some(uploaded)) => Some(known.min(uploaded)),
+                (known, uploaded) => known.or(uploaded),
+            };
+            meta.yanked &= file.yanked;
+        }
+        let releases: Vec<VersionMeta> = releases.into_values().collect();
+        Ok(releases
+            .iter()
+            .any(|meta| meta.published_at.is_some())
+            .then_some(releases))
+    }
+
+    /// Whether an index answered that it does not serve this page or format,
+    /// which leaves its other API to ask.
+    fn not_served(status: reqwest::StatusCode) -> bool {
+        matches!(status.as_u16(), 404 | 405 | 406 | 415)
+    }
+
+    /// The index's Simple API page for `package`, or `None` when it serves
+    /// none.
+    async fn fetch_simple(&self, package: &str) -> Result<Option<SimpleApiResponse>> {
         let normalized = package.to_lowercase().replace('_', "-");
 
         // Try Simple API with PEP 691 content negotiation
@@ -466,27 +565,36 @@ impl PyPiRegistry {
                     .json()
                     .await
                     .map_err(|error| super::RegistryRequestError::new(error.into()))?;
-                return Ok(PackageResponse::Simple(data));
+                return Ok(Some(data));
             } else {
                 // HTML format (standard Simple API or PEP 691 HTML)
                 let html = simple_response
                     .text()
                     .await
                     .map_err(|error| super::RegistryRequestError::new(error.into()))?;
-                return Ok(PackageResponse::Simple(SimpleApiResponse {
+                return Ok(Some(SimpleApiResponse {
                     files: Self::html_files(&html),
                 }));
             }
         }
 
-        if !matches!(simple_response.status().as_u16(), 404 | 405 | 406 | 415) {
+        if !Self::not_served(simple_response.status()) {
             return Err(super::RegistryRequestError::new(anyhow!(http_error_message(
                 simple_response.status(), "Package", package,
                 Some("Check the project's index URL and UV_INDEX_<NAME>_USERNAME / UV_INDEX_<NAME>_PASSWORD credentials")
             ))).into());
         }
 
+        Ok(None)
+    }
+
+    async fn fetch_package(&self, package: &str) -> Result<PackageResponse> {
+        if let Some(data) = self.fetch_simple(package).await? {
+            return Ok(PackageResponse::Simple(data));
+        }
+
         // An absent/unsupported Simple endpoint may use the legacy JSON API.
+        let normalized = package.to_lowercase().replace('_', "-");
         let json_url = format!("{}/pypi/{}/json", self.index_url, normalized);
         let response = self
             .get_with_retry(&json_url)
@@ -932,6 +1040,13 @@ impl Registry for MultiPyPiRegistry {
         Err(last_error.unwrap_or_else(|| anyhow!("No index resolved '{package}'")))
     }
 
+    fn publish_date_sources(&self, package: &str) -> Vec<String> {
+        self.registries
+            .iter()
+            .flat_map(|registry| registry.publish_date_sources(package))
+            .collect()
+    }
+
     /// Normal mode retains first non-empty metadata lookup across indexes.
     /// Strict mode instead binds metadata to the index answering the query,
     /// including that index's empty answer or lookup failure.
@@ -1085,54 +1200,24 @@ impl Registry for PyPiRegistry {
         self.list_versions(package).await
     }
 
+    /// Upload times come from the legacy JSON API, or from the Simple API's
+    /// `upload-time` (PEP 700) when the index serves no legacy API or lists no
+    /// time in it.
     async fn list_versions(&self, package: &str) -> Result<Vec<VersionMeta>> {
-        let normalized = package.to_lowercase().replace('_', "-");
-        let json_url = format!("{}/pypi/{}/json", self.index_url, normalized);
-        let response = self.get_with_retry(&json_url).await?;
+        let legacy = self.legacy_versions(package).await?;
+        if legacy.iter().any(|meta| meta.published_at.is_some()) {
+            return Ok(legacy);
+        }
+        Ok(self.dated_simple_versions(package).await?.unwrap_or(legacy))
+    }
 
-        let status = response.status();
-        if status == reqwest::StatusCode::NOT_FOUND {
-            return Ok(Vec::new());
+    fn publish_date_sources(&self, _package: &str) -> Vec<String> {
+        let index = super::uv_policy::index_identity(&self.index_url);
+        if index.is_empty() {
+            Vec::new()
+        } else {
+            vec![index]
         }
-        if !status.is_success() {
-            return Err(anyhow!(http_error_message(
-                status,
-                "Package",
-                package,
-                Some(
-                    "For private PyPI, configure credentials in ~/.netrc or use UV_INDEX_URL with credentials."
-                )
-            )));
-        }
-
-        let data: PyPiResponse = response.json().await?;
-        let mut out = Vec::new();
-        for (version_str, files) in data.releases.iter() {
-            // A release whose files were all yanked or deleted installs
-            // nothing, so it is flagged the way a yanked release is: PyPI
-            // keeps the version key with an empty file list after deletion.
-            let all_yanked = files.iter().all(|f| f.yanked);
-            // `releases` deserialises into a HashMap, so file order is
-            // non-deterministic. Use the earliest upload timestamp across all
-            // files - that's when the version first became fetchable.
-            let published_at = files
-                .iter()
-                .filter_map(|f| {
-                    f.upload_time_iso_8601
-                        .as_deref()
-                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                        .map(|dt| dt.with_timezone(&chrono::Utc))
-                })
-                .min();
-            let prerelease = !Self::is_stable_version(version_str);
-            out.push(VersionMeta {
-                version: version_str.clone(),
-                published_at,
-                yanked: all_yanked,
-                prerelease,
-            });
-        }
-        Ok(out)
     }
 
     /// Python distributions are not pinned to Git refs.
@@ -2473,6 +2558,135 @@ mod tests {
 
         let v_1_0 = versions.iter().find(|v| v.version == "1.0.0").unwrap();
         assert!(v_1_0.yanked);
+    }
+
+    /// Mounts `/simple/requests/` answering `files` as PEP 691 JSON.
+    async fn simple_page(server: &wiremock::MockServer, files: serde_json::Value) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        Mock::given(method("GET"))
+            .and(path("/simple/requests/"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                serde_json::json!({"files": files}).to_string(),
+                "application/vnd.pypi.simple.v1+json",
+            ))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn upload_times_come_from_the_simple_api_without_a_dated_legacy_api() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let undated = r#"{"releases": {"2.31.0": [{"yanked": false}]}}"#;
+        for legacy in [
+            ResponseTemplate::new(404),
+            ResponseTemplate::new(405),
+            ResponseTemplate::new(200).set_body_string(undated),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/pypi/requests/json"))
+                .respond_with(legacy)
+                .mount(&server)
+                .await;
+            simple_page(
+                &server,
+                serde_json::json!([
+                    {"filename": "requests-2.31.0.tar.gz", "upload-time": "2024-05-21T10:00:00Z"},
+                    {"filename": "requests-2.31.0-py3-none-any.whl", "yanked": "broken",
+                     "upload-time": "2024-05-20T10:00:00.123456Z"},
+                    {"filename": "requests-2.30.0.tar.gz", "yanked": true,
+                     "upload-time": "2024-01-15T10:00:00Z"},
+                    {"filename": "requests-3.0.0rc1.tar.gz"}
+                ]),
+            )
+            .await;
+
+            let registry = PyPiRegistry::with_index_url(server.uri());
+            let mut versions = registry.list_versions("requests").await.unwrap();
+            versions.sort_by(|a, b| a.version.cmp(&b.version));
+            let seen: Vec<_> = versions
+                .iter()
+                .map(|v| {
+                    (
+                        v.version.as_str(),
+                        v.published_at.map(|t| t.date_naive().to_string()),
+                        v.yanked,
+                        v.prerelease,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                seen,
+                vec![
+                    ("2.30.0", Some("2024-01-15".to_string()), true, false),
+                    ("2.31.0", Some("2024-05-20".to_string()), false, false),
+                    ("3.0.0rc1", None, false, true),
+                ]
+            );
+        }
+    }
+
+    /// An index that has the package but dates nothing stays out of the way of
+    /// a later index that does.
+    #[tokio::test]
+    async fn an_undated_simple_page_leaves_the_dates_to_the_next_index() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mirror = MockServer::start().await;
+        simple_page(
+            &mirror,
+            serde_json::json!([{"filename": "requests-2.31.0.tar.gz"}]),
+        )
+        .await;
+        let dated = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/pypi/requests/json"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"{"releases": {"2.31.0": [{"upload_time_iso_8601": "2024-05-20T10:00:00Z"}]}}"#,
+            ))
+            .mount(&dated)
+            .await;
+        let multi = MultiPyPiRegistry::from_primary_and_extras(
+            PyPiRegistry::with_index_url(mirror.uri()),
+            vec![dated.uri()],
+        );
+        let versions = multi.list_versions("requests").await.unwrap();
+        assert!(versions[0].published_at.is_some(), "{versions:?}");
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_simple_page_is_not_an_answer_about_upload_times() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/simple/requests/"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        PyPiRegistry::with_index_url(server.uri())
+            .list_versions("requests")
+            .await
+            .expect_err("the index refused the question");
+    }
+
+    #[test]
+    fn publish_date_sources_name_every_index_without_credentials() {
+        let multi = MultiPyPiRegistry::from_primary_and_extras(
+            PyPiRegistry::with_index_url(
+                "https://user:secret@one.example/api/pypi/main?token=secret".to_string(),
+            ),
+            vec!["https://user:secret@two.example/simple".to_string()],
+        );
+        assert_eq!(
+            multi.publish_date_sources("requests"),
+            ["https://one.example/api/pypi/main", "https://two.example"]
+        );
     }
 
     #[tokio::test]

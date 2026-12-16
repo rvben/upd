@@ -591,6 +591,14 @@ pub trait Registry: Send + Sync {
         }
     }
 
+    /// The URLs of the registries asked for the publish dates of `package`,
+    /// without credentials, so a report that dates are missing can say where.
+    /// Empty when the registry's name says it all. Decorators must forward
+    /// this method.
+    fn publish_date_sources(&self, _package: &str) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Publication metadata for the same query used to resolve the candidate.
     /// Multi-index registries must keep strict dates on the answering index.
     async fn list_versions_for_cooldown_query(

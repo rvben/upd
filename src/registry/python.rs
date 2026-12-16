@@ -330,6 +330,9 @@ impl Registry for PythonRegistry<'_> {
             })
             .collect())
     }
+    fn publish_date_sources(&self, package: &str) -> Vec<String> {
+        self.inner.publish_date_sources(package)
+    }
     async fn list_ref_names(&self, package: &str) -> Result<Vec<String>> {
         self.inner.list_ref_names(package).await
     }

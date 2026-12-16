@@ -253,6 +253,24 @@ NuGet, Gradle Maven metadata, Terraform Registry, and generic OCI tag listings d
 per-version publish dates we can consume today; cooldown is reported as
 unavailable for those files.
 
+For Python, `upd` asks the index the package comes from: first its JSON API
+(`<index>/pypi/<package>/json`), then the `upload-time` fields of its Simple API
+([PEP 700](https://peps.python.org/pep-0700/)). It does not ask pypi.org on
+behalf of a private index, because a package of the same name there can be a
+different one. When neither answers with a time, the run says which index it
+asked:
+
+```text
+cooldown unavailable for pypi: https://pypi.example.com returned no publish dates
+```
+
+A mirror that cannot serve upload times can be combined with one that does:
+outside strict mode the first index with dates is used, so listing
+`https://pypi.org/simple` as an extra index adds them. That also lets package
+versions resolve from it, so do this only for a mirror of pypi.org: with an
+index that holds packages of your own, anyone could publish a package under one
+of those names on pypi.org.
+
 ### Strict publication dates
 
 Opt in to stateless, fail-closed selection with:
