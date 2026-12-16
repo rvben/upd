@@ -93,7 +93,7 @@ but must leave the repository clean; dependency updates belong exclusively to
 |-------|---------|---------|
 | `stage` | `test` | Existing pipeline stage for the job |
 | `image` | pinned Debian digest | Linux job image; Debian and Alpine bootstrapping are supported |
-| `upd_version` | `v0.18.12` | Exact released `upd` version |
+| `upd_version` | `v0.18.14` | Exact released `upd` version |
 | `upd_sha256` | built in for the default version | Exact archive checksum when changing the version or target |
 | `upd_target` | detected | Release target; Linux x86-64 and ARM64 GNU are detected |
 | `paths` | `.` | Whitespace-separated repository paths passed to `upd` |
@@ -123,9 +123,9 @@ changing `upd_version` or `upd_target`, also supply the published archive digest
 include:
   - remote: "https://raw.githubusercontent.com/rvben/upd/<FULL_COMMIT_SHA>/ci/gitlab-dependency-update.yml"
     inputs:
-      upd_version: "v0.18.12"
+      upd_version: "v0.18.14"
       upd_target: "x86_64-unknown-linux-gnu"
-      upd_sha256: "7d1c8ef58ceefbee6b24a7d97c9195895edfdf355cdb16a946bf989478bfd587"
+      upd_sha256: "110a6909743b1ac207180843246a0fdd7275b72b294eb791efe735b8f4c74b82"
 ```
 
 The runner needs outbound HTTPS access to the pinned GitHub release artifact.
