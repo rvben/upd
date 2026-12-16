@@ -219,5 +219,7 @@ async fn results_keep_package_order_scoped_fixes_and_detail_failure_fallback() {
     assert_eq!(fallback.id, "FAILED");
     assert!(fallback.summary.is_none());
     assert!(fallback.fixed_version.is_none());
-    assert_eq!(detail_count(&server).await, 3);
+    // One request for each answered detail, and three for the one that keeps
+    // failing before its package falls back to the bare advisory.
+    assert_eq!(detail_count(&server).await, 5);
 }
