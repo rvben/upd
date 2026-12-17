@@ -487,6 +487,45 @@ fn audit_with_osv_unreachable_exits_two() {
     );
 }
 
+/// Exit 2: OSV answers a batch with fewer results than it was asked for. The
+/// packages without a result were never checked, so the run must not pass.
+#[tokio::test]
+async fn audit_with_a_short_osv_batch_answer_exits_two() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/querybatch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "results": [{ "vulns": [] }]
+        })))
+        .mount(&server)
+        .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(
+        tmp.path().join("requirements.txt"),
+        "requests==1.0.0\nflask==1.0.0\nclick==1.0.0\n",
+    )
+    .unwrap();
+
+    let (stdout, stderr, code) = run_with_env(
+        &["audit", "--no-cache"],
+        tmp.path(),
+        &[("OSV_API_URL", &server.uri())],
+    );
+
+    assert_eq!(
+        code, 2,
+        "a batch answered for 1 of 3 packages must exit 2; stdout: {stdout}; stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("1 results for 3 queries") || stdout.contains("1 results for 3 queries"),
+        "the error must name the mismatch; stdout: {stdout}; stderr: {stderr}"
+    );
+}
+
 // ── --show-config tests ───────────────────────────────────────────────────────
 
 /// A config file exercising every setting `--show-config` claims to report.
