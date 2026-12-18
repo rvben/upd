@@ -72,13 +72,20 @@ pub fn write_uv_constraint_floor(
     };
 
     let target_norm = pep503_normalize(package);
-    let mut existing_idx: Option<usize> = None;
+    // The entry to replace, with the extras written on it, so replacing a
+    // weaker entry keeps them.
+    let mut existing: Option<(usize, String)> = None;
     for (idx, item) in array.iter().enumerate() {
         let Some(entry) = item.as_str() else { continue };
         let name_end = entry
             .find(|c: char| "=<>!~".contains(c))
             .unwrap_or(entry.len());
-        if pep503_normalize(entry[..name_end].trim()) != target_norm {
+        let written_name = entry[..name_end].trim();
+        let (bare_name, extras) = written_name
+            .find('[')
+            .map_or((written_name, ""), |at| written_name.split_at(at));
+        let bare_name = bare_name.trim();
+        if pep503_normalize(bare_name) != target_norm {
             continue;
         }
         match parse_simple_constraint(entry) {
@@ -87,7 +94,9 @@ pub fn write_uv_constraint_floor(
                     Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal) => {
                         return Ok(FloorWriteOutcome::AlreadySatisfied);
                     }
-                    Some(std::cmp::Ordering::Less) => existing_idx = Some(idx),
+                    Some(std::cmp::Ordering::Less) => {
+                        existing = Some((idx, extras.to_string()));
+                    }
                     None => {
                         return Ok(FloorWriteOutcome::Unfixable(format!(
                             "existing constraint \"{entry}\" is not a simple form (==/>=/~=); refusing to replace it - ensure it floors {package} at >={floor}"
@@ -105,12 +114,11 @@ pub fn write_uv_constraint_floor(
     }
 
     if !dry_run {
-        let new_entry = format!("{package}>={floor}");
-        match existing_idx {
-            Some(idx) => {
-                array.replace(idx, new_entry);
+        match existing {
+            Some((idx, extras)) => {
+                array.replace(idx, format!("{package}{extras}>={floor}"));
             }
-            None => array.push(new_entry),
+            None => array.push(format!("{package}>={floor}")),
         }
         write_file_atomic(pyproject, &doc.to_string())?;
     }
@@ -198,6 +206,32 @@ mod tests {
                 "no bytes written"
             );
         }
+    }
+
+    /// An existing entry naming the package with extras is the package's
+    /// constraint. Comparing the name with its extras attached missed it, so a
+    /// second entry was appended beside a pin it contradicts.
+    #[test]
+    fn an_entry_written_with_extras_is_the_packages_constraint() {
+        let pyproject = |entry: &str| {
+            format!(
+                "[project]\nname = \"t\"\nversion = \"1.0.0\"\n\n[tool.uv]\nconstraint-dependencies = [\"{entry}\"]\n"
+            )
+        };
+
+        let (_d, path) = write_pyproject(&pyproject("Lockonly[cli]==0.30"));
+        let out = write_uv_constraint_floor(&path, "lockonly", "0.49.1", false).unwrap();
+        assert_eq!(out, FloorWriteOutcome::Written);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            pyproject("lockonly[cli]>=0.49.1")
+        );
+
+        let (_d, path) = write_pyproject(&pyproject("lockonly[cli] >= 0.50"));
+        let before = std::fs::read_to_string(&path).unwrap();
+        let out = write_uv_constraint_floor(&path, "lockonly", "0.49.1", false).unwrap();
+        assert_eq!(out, FloorWriteOutcome::AlreadySatisfied);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
     }
 
     #[test]
