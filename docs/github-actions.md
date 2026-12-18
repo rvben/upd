@@ -303,7 +303,8 @@ The update job cannot request an OIDC token.
 | `packages` | empty | Comma-separated exact-name or case-sensitive glob filter |
 | `min-age` | `7d` | Minimum eligible release age; empty uses project configuration |
 | `max-bump` | `minor` | Highest applied bump; empty uses project configuration |
-| `lock` | `false` | Regenerate lockfiles using tools available on the runner |
+| `lock` | `false` | Regenerate lockfiles using tools available on the runner, for updates and security fixes alike |
+| `security-remediation` | `true` | Apply available OSV-advisory fixes (`upd audit --fix-audit`) before the update, in the same proposal and never held back by `min-age`. With `lock: false` a fix changes manifests only and awaits your lockfile regeneration; a fix only a relock could apply, or one the manifest already requires while the lockfile still records the vulnerable release, is listed as left open |
 | `update-action-shas` | `true` | Verify and update immutable Action SHA pins |
 | `prepare-command` | empty | Prepare project tooling without changing repository files |
 | `validation-command` | empty | Check updates before publishing |
@@ -565,8 +566,11 @@ Personal access tokens are not revoked by this workflow.
 Treat the configured branch, generated commit, title, and description as
 automation-owned. Later successful runs replace them.
 
-The reusable workflow exposes `changed` and `pull-request-url` outputs for caller
-jobs.
+The reusable workflow exposes `changed`, `pull-request-url` and
+`security-advisories-fixed` outputs for caller jobs. `security-advisories-fixed`
+counts the distinct advisories the security fixes resolved: an advisory counts
+only when every dependency it names was fixed, so one that a blocked or skipped
+fix leaves open on any dependency, or that no release resolves, is not counted.
 
 ## Pull-request review experience
 

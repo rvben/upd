@@ -70,6 +70,7 @@ struct PublishRun<'a> {
     validation_configured: bool,
     has_publishing_token: bool,
     security_report_json: Option<&'a str>,
+    lock: bool,
 }
 
 struct Fixture {
@@ -245,6 +246,7 @@ esac
             validation_configured,
             has_publishing_token,
             security_report_json: None,
+            lock: false,
         });
     }
 
@@ -269,6 +271,26 @@ esac
             validation_configured: true,
             has_publishing_token: true,
             security_report_json: Some(security_report_json),
+            lock: false,
+        });
+    }
+
+    /// The same run with the workflow's `lock` input set to `lock`.
+    fn run_publish_with_security_report_and_lock(
+        &self,
+        lock: bool,
+        report_json: &str,
+        security_report_json: &str,
+    ) {
+        self.run_publish_full(PublishRun {
+            changed: true,
+            content: "new",
+            auto_merge: false,
+            report_json,
+            validation_configured: true,
+            has_publishing_token: true,
+            security_report_json: Some(security_report_json),
+            lock,
         });
     }
 
@@ -281,6 +303,7 @@ esac
             validation_configured,
             has_publishing_token,
             security_report_json,
+            lock,
         } = run;
         git(
             &self.checkout,
@@ -357,7 +380,7 @@ esac
             .current_dir(&self.checkout)
             .env("AUTO_MERGE", auto_merge.to_string())
             .env("CHANGED", changed.to_string())
-            .env("LOCK", "false")
+            .env("LOCK", lock.to_string())
             .env("MAX_BUMP", "minor")
             .env("MIN_AGE", "7d")
             .env("PRESENTATION", &presentation)
@@ -799,8 +822,11 @@ fn github_presentation_surfaces_an_applied_security_fix() {
     let fixture = Fixture::new();
     let report = r#"{"files":[],"summary":{"updates_total":0,"files_with_changes":0,"held_back":0,"capped":0,"skipped":0,"warnings":0}}"#;
     let security_report = r#"{
+      "vulnerabilities": [
+        {"package":"rustls","ecosystem":"crates.io","version":"0.23.43","id":"RUSTSEC-2026-0001"}
+      ],
       "fixes": [
-        {"package":"rustls","from_version":"0.23.43","to_version":"0.23.45","path":"Cargo.lock","status":"applied"}
+        {"package":"rustls","ecosystem":"crates.io","from_version":"0.23.43","to_version":"0.23.45","path":"Cargo.lock","status":"applied"}
       ],
       "summary": {"vulnerabilities": 1}
     }"#;
@@ -897,10 +923,14 @@ fn apply_security_fixes_step_continues_on_a_blocked_fix() {
         r#"#!/usr/bin/env bash
 set -euo pipefail
 cat <<'EOF'
-{"fixes":[
-  {"package":"cratea","from_version":"1.0.0","to_version":"1.1.0","path":"Cargo.lock","status":"applied"},
-  {"package":"crateb","from_version":"1.0.0","to_version":"1.1.0","path":"Cargo.lock","status":"blocked","error":"pinner-core requires crateb ^1.0"}
-],"summary":{"vulnerabilities":2,"errors":0}}
+{"vulnerabilities":[
+  {"package":"cratea","ecosystem":"crates.io","version":"1.0.0","id":"GHSA-aaaa"},
+  {"package":"cratea","ecosystem":"crates.io","version":"1.0.0","id":"GHSA-bbbb"},
+  {"package":"crateb","ecosystem":"crates.io","version":"1.0.0","id":"GHSA-cccc"}
+],"fixes":[
+  {"package":"cratea","ecosystem":"crates.io","from_version":"1.0.0","to_version":"1.1.0","path":"Cargo.lock","status":"applied"},
+  {"package":"crateb","ecosystem":"crates.io","from_version":"1.0.0","to_version":"1.1.0","path":"Cargo.lock","status":"blocked","error":"pinner-core requires crateb ^1.0"}
+],"summary":{"vulnerabilities":3,"errors":0}}
 EOF
 exit 6
 "#,
@@ -929,8 +959,8 @@ exit 6
     );
     assert_eq!(
         fs::read_to_string(&output_path).unwrap(),
-        "advisories-fixed=1\n",
-        "only the applied fix counts; the blocked one is not silently counted as fixed"
+        "advisories-fixed=2\n",
+        "only the advisories of the applied fix count; the blocked one is not counted as fixed"
     );
 }
 
@@ -978,6 +1008,255 @@ exit 2
         "a genuine tool error must still fail the job\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Runs the "Apply available security fixes" step's real script with the
+/// workflow's `lock` input set to `lock`, against a stub `upd` that records
+/// its arguments, prints `report` and exits 6. Returns the arguments upd was
+/// given, one per line, and the step's `GITHUB_OUTPUT`.
+fn run_security_step(lock: bool, report: &str) -> (String, String) {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir(&bin_dir).unwrap();
+    let args_path = tmp.path().join("upd-args");
+    let stub_report = tmp.path().join("stub-report.json");
+    fs::write(&stub_report, report).unwrap();
+    let output_path = tmp.path().join("github-output");
+    fs::write(&output_path, "").unwrap();
+    write_executable(
+        &bin_dir.join("upd"),
+        &format!(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > '{}'\ncat '{}'\nexit 6\n",
+            args_path.display(),
+            stub_report.display()
+        ),
+    );
+
+    let path = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap());
+    let output = isolated::command("bash")
+        .arg("-c")
+        .arg(workflow_script("Apply available security fixes"))
+        .current_dir(tmp.path())
+        .env("GITHUB_TOKEN", "test-token")
+        .env("LOCK", lock.to_string())
+        .env("LANGS", "")
+        .env("PATHS", ".")
+        .env("REPORT", tmp.path().join("upd-security-report.json"))
+        .env("GITHUB_OUTPUT", &output_path)
+        .env("PATH", path)
+        .output()
+        .expect("security-fix step starts");
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (
+        fs::read_to_string(&args_path).unwrap(),
+        fs::read_to_string(&output_path).unwrap(),
+    )
+}
+
+/// `upd audit --fix-audit --apply` regenerates lockfiles unless told not to,
+/// so with `lock: false` the step must pass `--no-lock`: a runner without the
+/// ecosystem tools would otherwise fail, and one with them would commit
+/// lockfiles the caller asked upd to leave alone.
+#[test]
+fn apply_security_fixes_step_follows_the_lock_input() {
+    let report = r#"{"vulnerabilities":[],"fixes":[],"summary":{"vulnerabilities":0,"errors":0}}"#;
+    let (args, _) = run_security_step(false, report);
+    let args: Vec<&str> = args.lines().collect();
+    assert!(args.contains(&"--no-lock"), "{args:?}");
+    assert!(!args.contains(&"--lock"), "{args:?}");
+
+    let (args, _) = run_security_step(true, report);
+    let args: Vec<&str> = args.lines().collect();
+    assert!(args.contains(&"--lock"), "{args:?}");
+    assert!(!args.contains(&"--no-lock"), "{args:?}");
+}
+
+/// A manifest that already requires the fix resolves its advisory only when
+/// the lockfile is regenerated; without that the lockfile still records the
+/// vulnerable release. A fix that wrote the manifest and awaits the relock
+/// counts either way.
+#[test]
+fn apply_security_fixes_step_counts_advisories_by_the_lock_input() {
+    let report = r#"{"vulnerabilities":[
+      {"package":"lodash","ecosystem":"npm","version":"4.17.20","id":"GHSA-lodash"},
+      {"package":"minimist","ecosystem":"npm","version":"1.2.5","id":"GHSA-minimist"}
+    ],"fixes":[
+      {"package":"lodash","ecosystem":"npm","from_version":"4.17.20","to_version":"4.17.21","path":"package.json","status":"pending_relock"},
+      {"package":"minimist","ecosystem":"npm","from_version":"1.2.5","to_version":"1.2.6","path":"package.json","status":"already_satisfied"}
+    ],"summary":{"vulnerabilities":2,"errors":0}}"#;
+    assert_eq!(run_security_step(false, report).1, "advisories-fixed=1\n");
+    assert_eq!(run_security_step(true, report).1, "advisories-fixed=2\n");
+}
+
+/// One advisory can name several packages. It is resolved only when every
+/// package it names is, so an advisory a blocked fix leaves open on one
+/// package is not counted for the package that was fixed, in the step output
+/// and in the PR alike.
+#[test]
+fn an_advisory_still_open_on_another_package_is_not_counted_as_resolved() {
+    let security_report = r#"{"vulnerabilities":[
+      {"package":"a","ecosystem":"npm","version":"1.0.0","id":"GHSA-SHARED"},
+      {"package":"a","ecosystem":"npm","version":"1.0.0","id":"GHSA-A"},
+      {"package":"b","ecosystem":"npm","version":"1.0.0","id":"GHSA-SHARED"}
+    ],"fixes":[
+      {"package":"a","ecosystem":"npm","from_version":"1.0.0","to_version":"1.0.1","path":"package.json","status":"applied"},
+      {"package":"b","ecosystem":"npm","from_version":"1.0.0","to_version":"2.0.0","path":"package.json","status":"blocked","error":"c requires b ^1"}
+    ],"summary":{"vulnerabilities":3,"errors":0}}"#;
+    assert_eq!(
+        run_security_step(true, security_report).1,
+        "advisories-fixed=1\n"
+    );
+
+    let fixture = Fixture::new();
+    let report = r#"{"files":[],"summary":{"updates_total":0,"files_with_changes":0,"held_back":0,"capped":0,"skipped":0,"warnings":0}}"#;
+    fixture.run_publish_with_security_report_and_lock(true, report, security_report);
+    let presentation = fixture.presentation();
+    assert_eq!(
+        presentation["security_advisories_fixed"], 1,
+        "{presentation}"
+    );
+}
+
+/// The PR names the advisories its fixes resolve, never every advisory the
+/// audit found: one no release resolves, one a blocked fix leaves open, and
+/// one of a package fixed in one file but blocked in another are not
+/// resolved. With lockfile regeneration on, a manifest that already requires
+/// the fix resolves its advisory through the relock.
+#[test]
+fn github_presentation_counts_only_the_advisories_its_fixes_resolve() {
+    let fixture = Fixture::new();
+    let report = r#"{"files":[],"summary":{"updates_total":0,"files_with_changes":0,"held_back":0,"capped":0,"skipped":0,"warnings":0}}"#;
+    let security_report = r#"{
+      "vulnerabilities": [
+        {"package":"rustls","ecosystem":"crates.io","version":"0.23.43","id":"RUSTSEC-A"},
+        {"package":"rustls","ecosystem":"crates.io","version":"0.23.43","id":"GHSA-A"},
+        {"package":"minimist","ecosystem":"npm","version":"1.2.5","id":"GHSA-minimist"},
+        {"package":"lru","ecosystem":"crates.io","version":"0.12.0","id":"RUSTSEC-LRU"},
+        {"package":"idna","ecosystem":"crates.io","version":"0.5.0","id":"RUSTSEC-IDNA"},
+        {"package":"time","ecosystem":"crates.io","version":"0.3.0","id":"RUSTSEC-TIME"}
+      ],
+      "fixes": [
+        {"package":"rustls","ecosystem":"crates.io","from_version":"0.23.43","to_version":"0.23.45","path":"Cargo.lock","status":"applied"},
+        {"package":"minimist","ecosystem":"npm","from_version":"1.2.5","to_version":"1.2.6","path":"package.json","status":"already_satisfied"},
+        {"package":"lru","ecosystem":"crates.io","from_version":"0.12.0","to_version":"0.16.0","path":"Cargo.lock","status":"blocked","error":"ratatui-core requires lru ^0.12"},
+        {"package":"idna","ecosystem":"crates.io","from_version":"0.5.0","path":"Cargo.lock","status":"unfixable","error":"no published release resolves RUSTSEC-IDNA"},
+        {"package":"time","ecosystem":"crates.io","from_version":"0.3.0","to_version":"0.3.5","path":"a/Cargo.lock","status":"applied"},
+        {"package":"time","ecosystem":"crates.io","from_version":"0.3.0","to_version":"0.3.5","path":"b/Cargo.lock","status":"blocked","error":"pinner requires time =0.3.0"}
+      ],
+      "summary": {"vulnerabilities": 6}
+    }"#;
+    fixture.run_publish_with_security_report_and_lock(true, report, security_report);
+
+    let presentation = fixture.presentation();
+    assert_eq!(
+        presentation["security_advisories_fixed"], 3,
+        "{presentation}"
+    );
+    let body = fixture.body();
+    assert!(body.contains("Resolved 3 OSV advisory records;"), "{body}");
+    assert!(
+        fixture
+            .summary()
+            .contains("_Resolved 3 OSV advisory records;"),
+        "{}",
+        fixture.summary()
+    );
+}
+
+/// With lockfile regeneration off, a fix that wrote the manifest is listed
+/// and awaits the caller's relock. A fix that needs the lockfile regenerated
+/// (skipped), a manifest that already requires the fix over a lockfile still
+/// at the vulnerable release (already_satisfied), and an advisory no release
+/// resolves (unfixable) leave the dependency vulnerable, so each is listed as
+/// left open rather than dropped, without counting as a blocked update.
+#[test]
+fn github_presentation_without_lock_lists_the_advisories_it_leaves_open() {
+    let fixture = Fixture::new();
+    let report = r#"{"files":[],"summary":{"updates_total":0,"files_with_changes":0,"held_back":0,"capped":0,"skipped":0,"warnings":0}}"#;
+    let security_report = r#"{
+      "vulnerabilities": [
+        {"package":"lodash","ecosystem":"npm","version":"4.17.20","id":"GHSA-lodash"},
+        {"package":"minimist","ecosystem":"npm","version":"1.2.5","id":"GHSA-minimist"},
+        {"package":"rustls","ecosystem":"crates.io","version":"0.23.43","id":"RUSTSEC-A"},
+        {"package":"idna","ecosystem":"crates.io","version":"0.5.0","id":"RUSTSEC-IDNA"}
+      ],
+      "fixes": [
+        {"package":"lodash","ecosystem":"npm","from_version":"4.17.20","to_version":"4.17.21","path":"package.json","status":"pending_relock"},
+        {"package":"minimist","ecosystem":"npm","from_version":"1.2.5","to_version":"1.2.6","path":"package.json","status":"already_satisfied"},
+        {"package":"rustls","ecosystem":"crates.io","from_version":"0.23.43","to_version":"0.23.45","path":"Cargo.lock","status":"skipped","error":"regenerate Cargo.lock to apply this fix"},
+        {"package":"idna","ecosystem":"crates.io","from_version":"0.5.0","path":"Cargo.lock","status":"unfixable","error":"no published release resolves RUSTSEC-IDNA"}
+      ],
+      "summary": {"vulnerabilities": 4}
+    }"#;
+    fixture.run_publish_with_security_report_and_lock(false, report, security_report);
+
+    let presentation = fixture.presentation();
+    assert_eq!(
+        presentation["counts"]["security_fixes"], 1,
+        "{presentation}"
+    );
+    assert_eq!(presentation["security_fixes"][0]["package"], "lodash");
+    assert_eq!(presentation["security_advisories_fixed"], 1);
+    assert_eq!(presentation["counts"]["blocked"], 0);
+    assert_eq!(presentation["counts"]["security_open"], 3);
+    let open = presentation["security_open"].as_array().unwrap();
+    let packages: Vec<&str> = open
+        .iter()
+        .map(|row| row["package"].as_str().unwrap())
+        .collect();
+    assert_eq!(packages, ["idna", "minimist", "rustls"]);
+    assert_eq!(
+        open[0]["reason"],
+        "no published release resolves RUSTSEC-IDNA"
+    );
+    assert_eq!(
+        open[1]["reason"],
+        "the manifest already requires the fix, but the lockfile still records the vulnerable release until it is regenerated"
+    );
+    assert_eq!(open[2]["reason"], "regenerate Cargo.lock to apply this fix");
+
+    let summary = fixture.summary();
+    assert!(
+        summary.contains("### Security advisories left open (3)"),
+        "{summary}"
+    );
+    assert!(summary.contains("<code>minimist</code>"), "{summary}");
+    assert!(
+        summary.contains("3 vulnerable dependencies left unfixed."),
+        "{summary}"
+    );
+    let body = fixture.body();
+    assert!(
+        body.contains("**Needs attention:** 3 vulnerable dependencies were left unfixed."),
+        "{body}"
+    );
+}
+
+/// When the security step changes nothing and only leaves advisories open,
+/// the run is not reported as clean.
+#[test]
+fn github_presentation_reports_open_advisories_when_nothing_changed() {
+    let fixture = Fixture::new();
+    let report = r#"{"files":[],"summary":{"updates_total":0,"files_with_changes":0,"held_back":0,"capped":0,"skipped":0,"warnings":0}}"#;
+    let security_report = r#"{
+      "vulnerabilities": [{"package":"idna","ecosystem":"crates.io","version":"0.5.0","id":"RUSTSEC-IDNA"}],
+      "fixes": [{"package":"idna","ecosystem":"crates.io","from_version":"0.5.0","path":"Cargo.lock","status":"unfixable","error":"no published release resolves RUSTSEC-IDNA"}],
+      "summary": {"vulnerabilities": 1}
+    }"#;
+    fixture.run_publish_with_security_report(false, "", false, report, security_report);
+
+    let presentation = fixture.presentation();
+    assert_eq!(presentation["state"], "blocked_no_change", "{presentation}");
+    let summary = fixture.summary();
+    assert!(
+        summary.contains("**Needs attention.** No proposal was created; 1 vulnerable dependency was left unfixed."),
+        "{summary}"
     );
 }
 

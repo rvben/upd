@@ -52,7 +52,7 @@ on:
         type: string
         default: minor
       lock:
-        description: Regenerate lockfiles; requires ecosystem tools on the runner
+        description: Regenerate lockfiles for updates and security fixes; requires ecosystem tools on the runner
         type: boolean
         default: false
       security-remediation:
@@ -111,7 +111,7 @@ on:
         description: Whether upd produced a repository change
         value: ${{ jobs.update.outputs.changed }}
       security-advisories-fixed:
-        description: Count of OSV advisory records upd resolved via --fix-audit
+        description: Distinct OSV advisories resolved by the security fixes (upd audit --fix-audit)
         value: ${{ jobs.update.outputs.security-advisories-fixed }}
       pull-request-url:
         description: Created or updated pull-request URL
@@ -315,7 +315,8 @@ jobs:
         run: |
           set -euo pipefail
           args=(audit --fix-audit --apply --full-precision --format json)
-          [[ "$LOCK" == true ]] && args+=(--lock)
+          # --fix-audit --apply regenerates lockfiles unless told not to.
+          if [[ "$LOCK" == true ]]; then args+=(--lock); else args+=(--no-lock); fi
           [[ -n "$LANGS" ]] && args+=(--lang "$LANGS")
           read -r -a audit_paths <<< "${PATHS:-.}"
 
@@ -336,8 +337,19 @@ jobs:
             echo "upd reported errors while applying security fixes; refusing to publish a partial result" >&2
             exit 2
           fi
-          fixed="$(jq --raw-output '
-            [.fixes[]? | select(.status == "applied" or .status == "already_satisfied")] | length
+          # Distinct advisories every package they name is resolved for: a
+          # package is resolved when every fix for it resolves its advisories.
+          # Keep this identical to resolved_advisory_count in the presentation
+          # step.
+          fixed="$(jq --raw-output --argjson lock "$LOCK" '
+            def resolves:
+              .status == "applied" or .status == "pending_relock"
+              or ($lock and .status == "already_satisfied");
+            ([.fixes[]? | {key: [.ecosystem, .package], resolves: resolves}]
+             | group_by(.key) | map(select(all(.[]; .resolves)) | .[0].key)) as $resolved
+            | [.vulnerabilities[]? | [.ecosystem, .package] as $key
+               | {id, resolved: any($resolved[]; . == $key)}]
+            | group_by(.id) | map(select(all(.[]; .resolved))) | length
           ' "$REPORT")"
           echo "advisories-fixed=$fixed" >> "$GITHUB_OUTPUT"
 
@@ -556,9 +568,16 @@ jobs:
                   }])
               | unique_by([.package, .current, .reason, .path])
               | sort_by([.package, .path, .reason]);
+            # A fix resolves its advisories when the dependency is at the fixed
+            # release, or its manifest is and the lockfile awaits regeneration
+            # (pending_relock). A manifest that already required the fix
+            # (already_satisfied) resolves them only through a relock.
+            def resolves_advisories:
+              .status == "applied" or .status == "pending_relock"
+              or ($lock and .status == "already_satisfied");
             def security_fix_rows:
               [($security.fixes // [])[]
-               | select(.status == "applied" or .status == "already_satisfied")
+               | select(resolves_advisories)
                | {
                    package: (.package // "unknown dependency" | clean(160)),
                    from: (.from_version // "unknown" | clean(160)),
@@ -567,6 +586,33 @@ jobs:
                  }]
               | unique_by([.package, .from, .to, .path])
               | sort_by([.package, .path]);
+            # Fixes that leave the dependency vulnerable without being blocked
+            # by a requirement: those blocked_rows does not already list.
+            def security_open_rows:
+              [($security.fixes // [])[]
+               | select(.status == "skipped" or .status == "unfixable"
+                   or (.status == "already_satisfied" and ($lock | not)))
+               | {
+                   package: (.package // "unknown dependency" | clean(160)),
+                   current: (.from_version // "unknown" | clean(160)),
+                   reason: (.error // (
+                     if .status == "unfixable" then "no release resolves its advisories"
+                     elif .status == "already_satisfied" then
+                       "the manifest already requires the fix, but the lockfile still records the vulnerable release until it is regenerated"
+                     else "upd did not apply this fix" end) | clean(240)),
+                   path: (.path // "unknown file" | clean(160))
+                 }]
+              | unique_by([.package, .current, .reason, .path])
+              | sort_by([.package, .path, .reason]);
+            # Distinct advisories every package they name is resolved for: a
+            # package is resolved when every fix for it resolves its
+            # advisories. Keep this identical to the count in the security step.
+            def resolved_advisory_count:
+              ([($security.fixes // [])[] | {key: [.ecosystem, .package], resolves: resolves_advisories}]
+               | group_by(.key) | map(select(all(.[]; .resolves)) | .[0].key)) as $resolved
+              | [($security.vulnerabilities // [])[] | [.ecosystem, .package] as $key
+                 | {id, resolved: any($resolved[]; . == $key)}]
+              | group_by(.id) | map(select(all(.[]; .resolved))) | length;
             def nested_lockfile_rows:
               [(.nested_lockfiles // [])[] | {
                  manifest: (.manifest // "unknown file" | clean(160)),
@@ -582,10 +628,11 @@ jobs:
             | (policy_rows) as $policy_holds
             | (blocked_rows) as $blocked
             | (security_fix_rows) as $security_fixes
+            | (security_open_rows) as $security_open
             | (nested_lockfile_rows) as $nested_lockfiles
             | {
                 schema: 1,
-                state: (if $changed then "ready" elif ($blocked | length) > 0 then "blocked_no_change" else "clean" end),
+                state: (if $changed then "ready" elif ($blocked | length) + ($security_open | length) > 0 then "blocked_no_change" else "clean" end),
                 changed: $changed,
                 updates: $updates,
                 annotations: $annotations,
@@ -593,8 +640,9 @@ jobs:
                 policy_holds: $policy_holds,
                 blocked: $blocked,
                 security_fixes: $security_fixes,
+                security_open: $security_open,
                 nested_lockfiles: $nested_lockfiles,
-                security_advisories_fixed: ($security.summary.vulnerabilities // 0),
+                security_advisories_fixed: resolved_advisory_count,
                 changed_paths: ($changed_paths | map(clean(160)) | unique | sort),
                 counts: {
                   updates: ($updates | length),
@@ -610,6 +658,7 @@ jobs:
                   policy_holds: ($policy_holds | length),
                   blocked: ($blocked | length),
                   security_fixes: ($security_fixes | length),
+                  security_open: ($security_open | length),
                   nested_synced: ([$nested_lockfiles[] | select(.status == "synced")] | length),
                   nested_blocked: ([$nested_lockfiles[] | select(.status == "blocked")] | length),
                   warnings: ($report.summary.warnings // 0),
@@ -731,10 +780,18 @@ jobs:
                 "\(.counts.policy_holds) held by policy and \(.counts.blocked) blocked." +
                 (if .counts.security_fixes > 0 then
                    " Includes \(.counts.security_fixes) security \(plural(.counts.security_fixes; "fix"; "fixes"))."
+                 else "" end) +
+                (if .counts.security_open > 0 then
+                   " \(.counts.security_open) vulnerable \(plural(.counts.security_open; "dependency"; "dependencies")) left unfixed."
                  else "" end)
               elif .state == "blocked_no_change" then
-                "**Needs attention.** No proposal was created; \(.counts.blocked) " +
-                "\(plural(.counts.blocked; "dependency was"; "dependencies were")) blocked."
+                "**Needs attention.** No proposal was created; " +
+                ([(if .counts.blocked > 0 then
+                    "\(.counts.blocked) \(plural(.counts.blocked; "dependency was"; "dependencies were")) blocked"
+                  else empty end),
+                  (if .counts.security_open > 0 then
+                    "\(.counts.security_open) vulnerable \(plural(.counts.security_open; "dependency was"; "dependencies were")) left unfixed"
+                  else empty end)] | join(" and ")) + "."
               else
                 "**No update proposal was needed.** Repository dependencies are within the configured policy."
               end;
@@ -802,6 +859,16 @@ jobs:
                   "| \(.package | code) | \(.current | code) | \(.reason | html) | \(.path | code) |"
                 ) | join("\n"))
               end;
+            def security_open_section:
+              if (.security_open | length) == 0 then ""
+              else
+                "\n\n### Security advisories left open (\(.security_open | length))\n\n" +
+                "| Dependency | Current | Reason | Source |\n" +
+                "| --- | --- | --- | --- |\n" +
+                (.security_open | map(
+                  "| \(.package | code) | \(.current | code) | \(.reason | html) | \(.path | code) |"
+                ) | join("\n"))
+              end;
             # A blocked rvben/upd entry means upd could not verify or update
             # its own pinned reference in the workflows of this repository,
             # which leaves CI running an unintended upd version. That is easy
@@ -848,7 +915,7 @@ jobs:
               "- Lockfile regeneration: \(if .policy.lockfile_regeneration then "enabled" else "disabled" end)";
             "## upd dependency report\n\n" + overview +
             self_pin_alert +
-            security_section +
+            security_section + security_open_section +
             update_section + normalized_section + annotation_section + hold_section + blocked_section +
             nested_lockfile_section +
             changed_files_section + validation_section + policy_section +
@@ -1368,6 +1435,9 @@ jobs:
                else "" end) +
               (if .counts.blocked > 0 then
                  "\n**Needs attention:** \(.counts.blocked) \(plural(.counts.blocked; "dependency could"; "dependencies could")) not be changed safely."
+               else "" end) +
+              (if .counts.security_open > 0 then
+                 "\n**Needs attention:** \(.counts.security_open) vulnerable \(plural(.counts.security_open; "dependency was"; "dependencies were")) left unfixed."
                else "" end);
             def nested_lockfile_note:
               (if .counts.nested_synced > 0 then
