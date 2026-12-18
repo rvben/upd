@@ -1390,6 +1390,24 @@ mod tests {
         assert!(!contents.contains("7.2.3"), "must not promote to stable");
     }
 
+    #[tokio::test]
+    async fn a_prerelease_is_written_with_all_its_segments() {
+        let mut file = NamedTempFile::new().unwrap();
+        writeln!(file, "gem 'thing', '1.0.0.beta1'").unwrap();
+        let registry =
+            MockRegistry::new("rubygems").with_prerelease("thing", "0.9.0", "1.0.0.rc.1.2");
+
+        GemfileUpdater::new()
+            .update(file.path(), &registry, UpdateOptions::new(false, false))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(file.path()).unwrap(),
+            "gem 'thing', '1.0.0.rc.1.2'\n"
+        );
+    }
+
     /// When no newer pre-release exists and only a newer stable is available,
     /// a pre-release-pinned gem must not be silently promoted to stable.
     #[tokio::test]

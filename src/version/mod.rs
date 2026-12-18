@@ -93,7 +93,9 @@ fn match_tag_precision(original: &str, new_version: &str) -> String {
 /// and are preserved when the release segment count matches.
 ///
 /// For other version schemes (semver, Go, Ruby…) that `pep440_rs` cannot parse,
-/// the function falls back to counting dot-separated segments.
+/// only the dotted numbers of the release are counted, so a suffix such as
+/// `-dev.20261217.1` is likewise preserved when the release segment count
+/// matches.
 ///
 /// Examples:
 /// - ("2.0", "3.0.5") → "3.0"
@@ -101,6 +103,7 @@ fn match_tag_precision(original: &str, new_version: &str) -> String {
 /// - ("2", "3.0.5") → "3"
 /// - ("1.2.3.4", "5.6.7.8") → "5.6.7.8" (preserve all parts)
 /// - ("2.1117.0", "2.1117.0.post1") → "2.1117.0.post1" (post-release preserved)
+/// - ("5.0.0-beta", "7.2.0-dev.1") → "7.2.0-dev.1" (pre-release preserved)
 pub fn match_version_precision(original: &str, new_version: &str) -> String {
     use pep440_rs::Version;
 
@@ -126,16 +129,56 @@ pub fn match_version_precision(original: &str, new_version: &str) -> String {
         };
     }
 
-    // Fallback for non-PEP-440 versions (semver, Go modules, etc.)
-    let original_parts: Vec<&str> = original.split('.').collect();
-    let new_parts: Vec<&str> = new_version.split('.').collect();
-    let precision = original_parts.len();
-
-    if precision >= new_parts.len() {
+    // Every other scheme (semver, Go modules, RubyGems, prefixed tool versions).
+    let precision = numeric_release(original).1.split('.').count();
+    let (prefix, release) = numeric_release(new_version);
+    let components: Vec<&str> = release.split('.').collect();
+    if precision >= components.len() {
         new_version.to_string()
     } else {
-        new_parts[..precision].join(".")
+        format!("{prefix}{}", components[..precision].join("."))
     }
+}
+
+/// Split off what stands before a version's dotted numeric release, and that
+/// release: `temurin-21.0.5+11.0.LTS` gives `("temurin-", "21.0.5")`.
+///
+/// The release is the first dotted number, because a name before it may hold a
+/// digit of its own (`java17-22.3`), or the first number when none is dotted.
+/// What follows it (a pre-release, build metadata, RubyGems' lettered segments)
+/// may hold dots too, which separate identifiers and not release components.
+fn numeric_release(version: &str) -> (&str, &str) {
+    let without_build = version.split('+').next().unwrap_or(version);
+    let mut first = None;
+    let mut searched = 0;
+    while let Some(offset) = without_build[searched..].find(|c: char| c.is_ascii_digit()) {
+        let start = searched + offset;
+        let end = start + dotted_number_len(&without_build[start..]);
+        let number = (&version[..start], &version[start..end]);
+        if number.1.contains('.') {
+            return number;
+        }
+        first.get_or_insert(number);
+        searched = end;
+    }
+    first.unwrap_or((version, ""))
+}
+
+/// Length of the dot-separated numbers `text` starts with.
+fn dotted_number_len(text: &str) -> usize {
+    let mut end = 0;
+    for component in text.split('.') {
+        let digits = component.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            break;
+        }
+        // Every component after the first is preceded by a dot.
+        end += usize::from(end > 0) + digits;
+        if digits < component.len() {
+            break;
+        }
+    }
+    end
 }
 
 #[cfg(test)]
@@ -153,6 +196,100 @@ mod tests {
             for file_type in [FileType::Dockerfile, FileType::DockerCompose] {
                 assert_eq!(written_version(file_type, original, target, false), written);
             }
+        }
+    }
+
+    /// Dots inside a pre-release or build suffix separate identifiers of that
+    /// suffix, not release components, so they never shorten a version.
+    #[test]
+    fn dots_in_a_suffix_are_not_release_components() {
+        for (file_type, original, target, written) in [
+            (
+                FileType::PackageJson,
+                "5.0.0-beta",
+                "7.2.0-dev.20261217.1",
+                "7.2.0-dev.20261217.1",
+            ),
+            (
+                FileType::DenoJson,
+                "1.0.0-nightly",
+                "1.0.1-nightly.1",
+                "1.0.1-nightly.1",
+            ),
+            (
+                FileType::GoMod,
+                "v1.0.0-nightly",
+                "v1.1.0-nightly.2",
+                "v1.1.0-nightly.2",
+            ),
+            (
+                FileType::Gemfile,
+                "1.0.0.beta1",
+                "1.0.0.rc.1.2",
+                "1.0.0.rc.1.2",
+            ),
+            (
+                FileType::Csproj,
+                "9.0.0",
+                "10.0.0-preview.7.25380.108",
+                "10.0.0-preview.7.25380.108",
+            ),
+            (
+                FileType::TerraformTf,
+                "1.0.0",
+                "1.1.0-alpha.20261217",
+                "1.1.0-alpha.20261217",
+            ),
+            (
+                FileType::MiseToml,
+                "temurin-21.0.2",
+                "temurin-21.0.5+11.0.LTS",
+                "temurin-21.0.5+11.0.LTS",
+            ),
+            (
+                FileType::PreCommitConfig,
+                "v1.0.0-nightly",
+                "v1.1.0-nightly.2",
+                "v1.1.0-nightly.2",
+            ),
+            (
+                FileType::Annotated,
+                "v1.0.0-nightly",
+                "v1.1.0-nightly.2",
+                "v1.1.0-nightly.2",
+            ),
+        ] {
+            assert_eq!(
+                written_version(file_type, original, target, false),
+                written,
+                "{file_type:?}: {original} -> {target}"
+            );
+        }
+    }
+
+    /// A declaration shorter than the release still shortens it, suffix and all.
+    #[test]
+    fn a_shorter_declaration_drops_components_and_the_suffix() {
+        for (original, target, written) in [
+            ("21", "21.0.5+11.0.LTS", "21"),
+            ("1.0", "1.1.0-nightly.2", "1.1"),
+            ("v1", "v2.1.0-nightly.2", "v2"),
+            ("temurin-21", "temurin-25.0.1+8.0.LTS", "temurin-25"),
+            ("1.2.3-nightly", "1.2.4.5-nightly.1", "1.2.4"),
+            ("foo2-v1.0", "foo2-v1.1.3", "foo2-v1.1"),
+            ("foo2-v1", "foo2-v2.1.3", "foo2-v2"),
+            (
+                "graalvm-ce-java17-22.3",
+                "graalvm-ce-java17-23.0.1",
+                "graalvm-ce-java17-23.0",
+            ),
+            ("temurin-20", "temurin-21+35.1", "temurin-21+35.1"),
+        ] {
+            assert_eq!(
+                match_version_precision(original, target),
+                written,
+                "{original} -> {target}"
+            );
         }
     }
 

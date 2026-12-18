@@ -1983,6 +1983,40 @@ mod tests {
         assert!(!content.contains("\"1.0.0\""), "must not promote to stable");
     }
 
+    /// `7.2.0-dev` is not a release of a package that published
+    /// `7.2.0-dev.20261217.1`, so cutting the identifiers off writes a version
+    /// npm cannot install.
+    #[tokio::test]
+    async fn a_prerelease_is_written_with_all_its_identifiers() {
+        for (spec, expected) in [
+            ("5.0.0-beta", "7.2.0-dev.20261217.1"),
+            ("^5.0.0-beta", "^7.2.0-dev.20261217.1"),
+        ] {
+            let mut file = NamedTempFile::with_suffix(".json").unwrap();
+            write!(
+                file,
+                r#"{{ "dependencies": {{ "typescript": "{spec}" }} }}"#
+            )
+            .unwrap();
+            let registry = MockRegistry::new("npm").with_prerelease(
+                "typescript",
+                "7.1.2",
+                "7.2.0-dev.20261217.1",
+            );
+
+            let result = PackageJsonUpdater::new()
+                .update(file.path(), &registry, UpdateOptions::new(false, false))
+                .await
+                .unwrap();
+
+            assert_eq!(result.updated.len(), 1, "{result:?}");
+            assert_eq!(result.updated[0].2, "7.2.0-dev.20261217.1");
+            let json: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(file.path()).unwrap()).unwrap();
+            assert_eq!(json["dependencies"]["typescript"], expected);
+        }
+    }
+
     /// When no newer pre-release exists and only a newer stable is available,
     /// a pre-release-pinned package must not be silently promoted to stable.
     #[tokio::test]
