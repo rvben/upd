@@ -1040,8 +1040,11 @@ pub(crate) fn regenerate_at_lockfile(
         env: Vec::new(),
     };
 
-    // `go.sum` records checksums for the versions `go.mod` already names, so
-    // its refresh introduces no release of its own choosing.
+    // `go.sum` records checksums for the versions `go.mod` and minimal version
+    // selection already name, so its refresh introduces no release of its own
+    // choosing. The one exception is an import no requirement provides, which
+    // `go mod tidy` resolves to the newest release; such a module fails
+    // `go build` before upd touches it, so it is left ungated.
     let gate = match gate.filter(|_| lockfile_type != LockfileType::GoSum) {
         Some(RefreshGate::Keep(gate)) => gate,
         Some(RefreshGate::Report(gate)) => {
