@@ -42,7 +42,9 @@ An npm spec that names no published version is left alone and reported nowhere:
 `"*"`, a dist-tag (`"latest"`, `"next"`, `"beta"`), and the `workspace:`,
 `file:`, `link:`, `npm:`, `git+ssh:` and `github:owner/repo` forms all resolve
 somewhere other than a release on the registry, so there is no version to
-compare and nothing an update could move.
+compare and nothing an update could move. To keep a version in the manifest and
+move it along a tag, see
+[Following an npm dist-tag](configuration.md#following-an-npm-dist-tag).
 
 Python bump labels and `--only-bump` / `--max-bump` follow the changed release
 component: `0.0.77` → `0.0.78` is patch, and `0.77` → `0.78` is minor.

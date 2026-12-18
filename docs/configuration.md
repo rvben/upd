@@ -56,6 +56,10 @@ flask = "2.3.0"
 django = "4.2.0"
 "actions/setup-node" = "v4"   # Pin GitHub Actions
 "psf/black" = "24.0.0"        # Pin pre-commit hooks
+
+# Follow an npm dist-tag other than `latest`
+[npm.dist-tags]
+"htmx.org" = "next"
 ```
 
 | Option | Type | Description |
@@ -64,6 +68,7 @@ django = "4.2.0"
 | `include` | `string[]` | Path globs that add otherwise-unknown files to discovery as annotated files |
 | `exclude` | `string[]` | Path globs removed from discovery; takes precedence over `include` |
 | `pin` | `table` | Map of package names to pinned versions |
+| `npm.dist-tags` | `table` | Map of npm package names to the [dist-tag](#following-an-npm-dist-tag) each one follows instead of `latest` |
 | `update_action_shas` | `bool` | Whether SHA-pinned GitHub Actions are checked and updated. Defaults to `true`; `--update-action-shas` and `--no-update-action-shas` override it |
 | `automation.security_remediation` | `bool` | Allow scheduled security remediation to publish or clean up its rolling pull request, and a GitLab organization run to apply [security fixes](gitlab.md#security-fixes-in-organization-mode) here; the organization must allow them too. Defaults to `false` |
 | `automation.dependency_updates` | `bool` | Allow a GitLab organization run to keep a rolling dependency merge request open in this repository (see [GitLab](gitlab.md#organization-mode)). Defaults to `false` |
@@ -109,6 +114,40 @@ in force alongside it. Organization automation passes `--exclude-lang nix` so
 This is a root discovery policy, like `include`/`exclude`, shared by update,
 interactive update, alignment, audit, and their associated lockfile handling.
 Nested configuration does not re-enable files excluded by root discovery.
+
+### Following an npm dist-tag
+
+```toml
+[npm.dist-tags]
+"htmx.org" = "next"
+```
+
+Some packages publish a release line under a dist-tag other than `latest`. With
+a tag configured, upd moves the package to the release that tag names. Quote a
+package name that contains a dot, a slash or an `@`, and write it exactly as npm
+does: unlike `ignore` and `[pin]`, `lodash.merge` does not match `lodash-merge`.
+
+- **The tag decides.** Its release is used even when it is a prerelease or
+  deprecated, and a prerelease moves to a stable release when the tag does. Some
+  tags name a nightly build, so check what a tag holds with
+  `npm dist-tag ls <package>` before following it.
+- **A missing tag is an error.** upd never falls back to `latest`.
+- **The spec keeps its shape.** An exact pin moves to the tag's release. A caret,
+  a tilde or a range with a ceiling moves only while the release is inside it;
+  otherwise upd warns and leaves the spec for you to change. So does a shortened
+  version (`5` in mise) when the tag names a prerelease, which needs its full
+  version written out. A tag that names an
+  older release than the spec is also a warning, never a downgrade.
+- **Cooldown waits for that release.** One that is too new is skipped, and no
+  older release is offered in its place.
+- **`ignore` and `[pin]` win**, and `--only-bump` and `--max-bump` still apply.
+
+The setting covers every package upd looks up on npm: `package.json`, `npm:`
+imports in `deno.json`, npm `additional_dependencies` in pre-commit hooks,
+`npm:` tools in mise, and `# upd: npm <package>` annotations. It does not apply
+to `upd audit --fix-audit`, which looks for a release without the vulnerability.
+A spec that itself reads `latest` or `next` still names no version, so it is
+left alone. A nested `.updrc.toml` overrides its parent one package at a time.
 
 ### Preserving exact Python pins
 

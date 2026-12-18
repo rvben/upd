@@ -331,6 +331,8 @@ pub enum VersionQuery<'a> {
     Stable,
     IncludingPrereleases,
     Matching(&'a str),
+    /// The release a named npm dist-tag points at.
+    DistTag(&'a str),
 }
 
 impl VersionQuery<'_> {
@@ -347,6 +349,7 @@ impl VersionQuery<'_> {
                     .get_latest_version_matching(package, constraints)
                     .await
             }
+            Self::DistTag(tag) => registry.get_dist_tag_version(package, tag).await,
         }
     }
 
@@ -355,6 +358,7 @@ impl VersionQuery<'_> {
             Self::Stable => package.to_string(),
             Self::IncludingPrereleases => format!("{package}:prerelease"),
             Self::Matching(constraints) => format!("{package}:match:{constraints}"),
+            Self::DistTag(tag) => format!("{package}:dist-tag:{tag}"),
         }
     }
 }
@@ -552,6 +556,13 @@ pub trait Registry: Send + Sync {
         // Default: ignore constraints and return latest
         let _ = constraints;
         self.get_latest_version(package).await
+    }
+
+    /// The version an npm dist-tag names, exactly as published: a prerelease is
+    /// a valid answer. A tag the package does not publish is an error, because
+    /// any other release would be one the caller did not ask for.
+    async fn get_dist_tag_version(&self, _package: &str, _tag: &str) -> Result<String> {
+        anyhow::bail!("registry does not provide dist-tags")
     }
 
     /// Repeat a latest-version lookup after `stale_version` proved unusable.

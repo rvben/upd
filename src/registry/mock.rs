@@ -12,6 +12,8 @@ pub struct MockRegistry {
     versions: HashMap<String, (String, Option<String>)>,
     /// Map of package name + constraints to version
     constrained_versions: HashMap<(String, String), String>,
+    /// Map of package name + dist-tag to the version it names
+    dist_tags: HashMap<(String, String), String>,
     /// Map of package name to full version metadata entries
     version_metas: HashMap<String, Vec<VersionMeta>>,
     /// Map of package name to the ref names a consumer could pin to
@@ -44,6 +46,7 @@ impl MockRegistry {
         Self {
             versions: HashMap::new(),
             constrained_versions: HashMap::new(),
+            dist_tags: HashMap::new(),
             version_metas: HashMap::new(),
             ref_names: HashMap::new(),
             unavailable_ref_names: HashSet::new(),
@@ -76,6 +79,13 @@ impl MockRegistry {
     pub fn with_version(mut self, package: &str, version: &str) -> Self {
         self.versions
             .insert(package.to_string(), (version.to_string(), None));
+        self
+    }
+
+    /// Declare the version a dist-tag names.
+    pub fn with_dist_tag(mut self, package: &str, tag: &str, version: &str) -> Self {
+        self.dist_tags
+            .insert((package.to_string(), tag.to_string()), version.to_string());
         self
     }
 
@@ -305,6 +315,13 @@ impl Registry for MockRegistry {
 
         // Fall back to stable version
         self.get_latest_version(package).await
+    }
+
+    async fn get_dist_tag_version(&self, package: &str, tag: &str) -> Result<String> {
+        self.dist_tags
+            .get(&(package.to_string(), tag.to_string()))
+            .cloned()
+            .ok_or_else(|| anyhow!("no dist-tag '{tag}'"))
     }
 
     // Tests explicitly supply publication metadata for this synthetic provider.

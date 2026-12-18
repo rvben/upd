@@ -56,6 +56,10 @@
 //! [normalize.pyproject]
 //! dependencies = "at-least"
 //! dependency-groups = "exact"
+//!
+//! # Follow an npm dist-tag other than `latest` for a package
+//! [npm.dist-tags]
+//! "htmx.org" = "next"
 //! ```
 //!
 //! Unknown top-level keys produce a warning on stderr but do not stop execution.
@@ -108,6 +112,7 @@ const KNOWN_KEYS: &[&str] = &[
     "normalize",
     "update",
     "ecosystems",
+    "npm",
 ];
 
 /// Repository-level policy for unattended automation.
@@ -345,6 +350,74 @@ pub struct UpdateConfig {
     pub pyproject: Option<PyprojectUpdate>,
 }
 
+/// Settings for packages resolved through the npm registry.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NpmConfig {
+    /// The dist-tag each package follows instead of `latest` (name -> tag).
+    #[serde(default, rename = "dist-tags")]
+    pub dist_tags: HashMap<String, String>,
+}
+
+impl NpmConfig {
+    /// Refuse a package name that TOML read as nested tables.
+    ///
+    /// An unquoted `htmx.org = "next"` is the key `org` inside a table `htmx`.
+    /// Serde's answer to that is a type mismatch that never mentions quoting,
+    /// and dotted names are common on npm.
+    fn check_quoting(raw: &toml::Value, source_label: &str) -> Result<(), String> {
+        let Some(tags) = raw
+            .get("npm")
+            .and_then(|npm| npm.get("dist-tags"))
+            .and_then(toml::Value::as_table)
+        else {
+            return Ok(());
+        };
+        for (key, value) in tags {
+            let mut name = key.clone();
+            let mut value = value;
+            while let Some((part, inner)) = value.as_table().and_then(|table| table.iter().next()) {
+                name = format!("{name}.{part}");
+                value = inner;
+            }
+            if name != *key {
+                return Err(format!(
+                    "Invalid [npm.dist-tags] in config file {source_label}: \
+                     quote a package name that contains a dot, as in \"{name}\" = {value}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse a tag npm could never publish.
+    ///
+    /// A tag shares its position with a version range, so npm rejects a tag
+    /// that reads as one. Such a value here is someone asking for a version,
+    /// which is what `[pin]` does.
+    fn validate(&self, source_label: &str) -> Result<(), String> {
+        for (package, tag) in &self.dist_tags {
+            if crate::npm_range::parse_npm_range(tag).is_some() {
+                return Err(format!(
+                    "Invalid [npm.dist-tags] in config file {source_label}: \
+                     '{tag}' for '{package}' is a version, not a dist-tag; use [pin] to hold a version"
+                ));
+            }
+            let well_formed = !tag.is_empty()
+                && tag
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+            if !well_formed {
+                return Err(format!(
+                    "Invalid [npm.dist-tags] in config file {source_label}: \
+                     '{tag}' for '{package}' is not a dist-tag name"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Configuration loaded from .updrc.toml or upd.toml
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct UpdConfig {
@@ -402,6 +475,10 @@ pub struct UpdConfig {
     /// Settings for `upd audit` and `--fix-audit`.
     #[serde(default)]
     pub audit: AuditConfig,
+
+    /// Settings for packages resolved through the npm registry.
+    #[serde(default)]
+    pub npm: NpmConfig,
 }
 
 impl UpdConfig {
@@ -615,6 +692,8 @@ impl UpdConfig {
 
         warnings.extend(automation_warnings(&raw, source_label));
 
+        NpmConfig::check_quoting(&raw, source_label)?;
+
         // Parse into typed struct (uses the already-validated TOML)
         let config: Self = raw
             .try_into()
@@ -622,6 +701,7 @@ impl UpdConfig {
 
         config.selected_ecosystems(&[], &[])?;
         config.audit.validate(source_label)?;
+        config.npm.validate(source_label)?;
         Ok((config, warnings))
     }
 
@@ -679,6 +759,13 @@ exclude = [
 [pin]
 # example-package = "1.2.3"
 # another-package = ">=2.0,<3"
+
+# npm.dist-tags: follow a dist-tag other than `latest` for an npm package.
+# upd moves the package to whatever the tag names, prereleases included, and
+# reports an error when the package does not publish the tag. ignore and [pin]
+# still win. Quote names that contain a dot.
+[npm.dist-tags]
+# "htmx.org" = "next"
 
 # cooldown: minimum release age before upd will update to a version.
 # Accepts durations like "0" (disabled), "72h", "7d", "2w".
@@ -839,12 +926,21 @@ lock_build = false
             .map(|(_, v)| v.trim())
     }
 
+    /// The npm dist-tag configured for a package (if any).
+    ///
+    /// The name has to match exactly: `lodash.merge` and `lodash-merge` are
+    /// different packages on npm, so a separator is never folded.
+    pub fn npm_dist_tag(&self, package: &str) -> Option<&str> {
+        self.npm.dist_tags.get(package).map(String::as_str)
+    }
+
     /// Check if any configuration is present
     pub fn has_config(&self) -> bool {
         !self.ignore.is_empty()
             || !self.include.is_empty()
             || !self.exclude.is_empty()
             || !self.pin.is_empty()
+            || !self.npm.dist_tags.is_empty()
             || self.cooldown.is_some()
             || self.automation.security_remediation.is_some()
             || self.automation.dependency_updates.is_some()
@@ -893,6 +989,8 @@ lock_build = false
         for (pkg, version) in other.pin {
             self.pin.insert(pkg, version);
         }
+        // Override npm dist-tags per package
+        self.npm.dist_tags.extend(other.npm.dist_tags);
         // Child cooldown overrides parent entirely when set
         if other.cooldown.is_some() {
             self.cooldown = other.cooldown;
@@ -1152,16 +1250,8 @@ impl EffectiveConfig<'_> {
         out.push_str(&render_list("include", &self.config.include));
         out.push_str(&render_list("exclude", &self.config.exclude));
 
-        if self.config.pin.is_empty() {
-            out.push_str("pin: (none)\n");
-        } else {
-            out.push_str("pin:\n");
-            let mut entries: Vec<_> = self.config.pin.iter().collect();
-            entries.sort_by(|a, b| a.0.cmp(b.0));
-            for (name, version) in entries {
-                out.push_str(&format!("  {name} = {version}\n"));
-            }
-        }
+        out.push_str(&render_map("pin", &self.config.pin));
+        out.push_str(&render_map("npm.dist-tags", &self.config.npm.dist_tags));
 
         out.push_str(&format!(
             "update_action_shas: {}\n",
@@ -1221,13 +1311,6 @@ impl EffectiveConfig<'_> {
 
     /// Render the resolved settings as JSON for machine consumers.
     pub fn to_json(&self) -> serde_json::Value {
-        let mut pin = serde_json::Map::new();
-        let mut entries: Vec<_> = self.config.pin.iter().collect();
-        entries.sort_by(|a, b| a.0.cmp(b.0));
-        for (name, version) in entries {
-            pin.insert(name.clone(), serde_json::Value::String(version.clone()));
-        }
-
         let mut ecosystem = serde_json::Map::new();
         let mut cooldown_entries: Vec<_> = self.cooldown.per_ecosystem.iter().collect();
         cooldown_entries.sort_by(|a, b| a.0.cmp(b.0));
@@ -1246,7 +1329,8 @@ impl EffectiveConfig<'_> {
             "ignore": self.config.ignore,
             "include": self.config.include,
             "exclude": self.config.exclude,
-            "pin": pin,
+            "pin": sorted(&self.config.pin),
+            "npm": {"dist-tags": sorted(&self.config.npm.dist_tags)},
             "update_action_shas": self.update_action_shas,
             "normalize": self.config.normalize.and_then(|n| n.pyproject).map(|pyproject| {
                 let mut sections = serde_json::Map::new();
@@ -1290,6 +1374,25 @@ impl EffectiveConfig<'_> {
     }
 }
 
+/// A package map in name order, so two runs print it identically.
+fn sorted(map: &HashMap<String, String>) -> std::collections::BTreeMap<&str, &str> {
+    map.iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect()
+}
+
+/// Render one package map, naming emptiness explicitly rather than omitting it.
+fn render_map(label: &str, map: &HashMap<String, String>) -> String {
+    if map.is_empty() {
+        return format!("{label}: (none)\n");
+    }
+    let mut out = format!("{label}:\n");
+    for (name, value) in sorted(map) {
+        out.push_str(&format!("  {name} = {value}\n"));
+    }
+    out
+}
+
 /// Render one named list, naming emptiness explicitly rather than omitting it.
 fn render_list(label: &str, values: &[String]) -> String {
     if values.is_empty() {
@@ -1310,6 +1413,68 @@ mod tests {
 
     fn parse_audit(toml: &str) -> Result<UpdConfig, String> {
         UpdConfig::parse_with_warnings(toml, "test.toml").map(|(config, _)| config)
+    }
+
+    #[test]
+    fn npm_dist_tags_parse_and_match_the_exact_npm_name() {
+        let config = parse_audit(
+            "[npm.dist-tags]\n\"htmx.org\" = \"next\"\nreact = \"0.14-stable\"\nangular = \"v19-lts\"\n",
+        )
+        .unwrap();
+        assert_eq!(config.npm_dist_tag("htmx.org"), Some("next"));
+        assert_eq!(config.npm_dist_tag("htmx-org"), None);
+        assert_eq!(config.npm_dist_tag("react"), Some("0.14-stable"));
+        assert_eq!(config.npm_dist_tag("angular"), Some("v19-lts"));
+        assert_eq!(config.npm_dist_tag("vue"), None);
+        assert!(config.has_config());
+    }
+
+    #[test]
+    fn npm_dist_tags_refuses_an_unquoted_dotted_name_by_naming_the_fix() {
+        let error = parse_audit("[npm.dist-tags]\nhtmx.org = \"next\"\n").unwrap_err();
+        assert!(error.contains("\"htmx.org\" = \"next\""), "{error}");
+    }
+
+    #[test]
+    fn npm_dist_tags_refuses_values_that_cannot_be_tags() {
+        for (value, expected) in [
+            ("4.0.0", "use [pin]"),
+            ("^4", "use [pin]"),
+            ("", "not a dist-tag name"),
+            ("ne xt", "not a dist-tag name"),
+            ("a/b", "not a dist-tag name"),
+        ] {
+            let error = parse_audit(&format!("[npm.dist-tags]\nvue = \"{value}\"\n")).unwrap_err();
+            assert!(error.contains(expected), "{value}: {error}");
+        }
+        assert!(parse_audit("[npm]\ndist_tags = {}\n").is_err());
+    }
+
+    #[test]
+    fn npm_dist_tags_merge_per_package_and_show_in_config() {
+        let mut config =
+            parse_audit("[npm.dist-tags]\nvue = \"beta\"\nreact = \"next\"\n").unwrap();
+        config.merge(parse_audit("[npm.dist-tags]\nreact = \"canary\"\n").unwrap());
+        assert_eq!(config.npm_dist_tag("vue"), Some("beta"));
+        assert_eq!(config.npm_dist_tag("react"), Some("canary"));
+
+        let cooldown = config.to_cooldown_policy(None, None).unwrap();
+        let effective = EffectiveConfig {
+            source: None,
+            explicit: false,
+            config: &config,
+            cooldown: &cooldown,
+            update_action_shas: true,
+        };
+        assert!(
+            effective
+                .render_text()
+                .contains("npm.dist-tags:\n  react = canary\n  vue = beta\n")
+        );
+        assert_eq!(
+            effective.to_json()["npm"]["dist-tags"],
+            serde_json::json!({"react": "canary", "vue": "beta"})
+        );
     }
 
     #[test]

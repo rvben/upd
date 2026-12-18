@@ -2,6 +2,7 @@ mod annotated;
 mod cargo_toml;
 mod csproj;
 mod deno;
+mod dist_tag;
 mod docker;
 mod flake_lock;
 mod gemfile;
@@ -933,6 +934,14 @@ impl UpdateOptions {
         self.config
             .as_ref()
             .and_then(|c| c.get_pinned_version(package))
+    }
+
+    /// The npm dist-tag configured for a package (if any).
+    ///
+    /// Only the npm registry has dist-tags, so a caller that also resolves
+    /// other registries asks only for names it looks up on npm.
+    pub fn npm_dist_tag(&self, package: &str) -> Option<&str> {
+        self.config.as_ref().and_then(|c| c.npm_dist_tag(package))
     }
 
     /// Activate a cooldown policy with a fixed reference time for decisions.
@@ -2017,6 +2026,33 @@ pub async fn apply_cooldown(
     .await
 }
 
+/// Apply cooldown to the release an npm dist-tag names.
+///
+/// The tag is the whole choice: its release is either old enough or the
+/// dependency waits. No other release is offered in its place.
+pub(crate) async fn apply_dist_tag_cooldown(
+    registry: &dyn Registry,
+    package: &str,
+    current: &str,
+    target: &str,
+    tag: &str,
+    options: &UpdateOptions,
+) -> (CooldownOutcome, Option<CooldownNote>) {
+    apply_cooldown_for_query(
+        registry,
+        package,
+        current,
+        target,
+        None,
+        CooldownSelection {
+            current_is_prerelease: crate::version::is_prerelease_semver(target),
+            query: VersionQuery::DistTag(tag),
+        },
+        options,
+    )
+    .await
+}
+
 /// Apply cooldown while preserving the exact query used to resolve a candidate.
 pub(crate) async fn apply_cooldown_for_query(
     registry: &dyn Registry,
@@ -2135,6 +2171,23 @@ async fn apply_cooldown_inner(
                 Some(lookup_failed_note(ecosystem, &error)),
             );
         }
+    };
+
+    // A dist-tag names one release, so that release is the only candidate. The
+    // track and deprecation filters choose among releases; here the publisher
+    // has chosen, and applying them could only turn the choice away.
+    let versions = if let VersionQuery::DistTag(_) = query {
+        versions
+            .into_iter()
+            .filter(|v| v.version == latest)
+            .map(|v| crate::registry::VersionMeta {
+                yanked: false,
+                prerelease: current_is_prerelease,
+                ..v
+            })
+            .collect()
+    } else {
+        versions
     };
 
     use crate::cooldown::{CooldownDecision, select, select_without_floor};

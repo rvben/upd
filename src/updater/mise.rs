@@ -153,6 +153,15 @@ struct Lookup {
     name: String,
 }
 
+impl Lookup {
+    /// The dist-tag this lookup follows. Only npm has them.
+    fn dist_tag<'a>(&self, options: &'a UpdateOptions) -> Option<&'a str> {
+        (self.source == AnnotationSource::Npm)
+            .then(|| options.npm_dist_tag(&self.name))
+            .flatten()
+    }
+}
+
 /// One `[tools]` entry, with the registry that answers for it already decided.
 ///
 /// Resolution happens during the scan so that an entry upd cannot check is
@@ -487,11 +496,15 @@ impl Updater for MiseUpdater {
 
         let version_futures: Vec<_> = lookups
             .iter()
-            .map(|lookup| async move {
-                self.registries
-                    .for_source(lookup.source)?
-                    .get_latest_version(&lookup.name)
-                    .await
+            .map(|lookup| {
+                let tag = lookup.dist_tag(&options);
+                async move {
+                    let registry = self.registries.for_source(lookup.source)?;
+                    match tag {
+                        Some(tag) => registry.get_dist_tag_version(&lookup.name, tag).await,
+                        None => registry.get_latest_version(&lookup.name).await,
+                    }
+                }
             })
             .collect();
 
@@ -555,16 +568,32 @@ impl Updater for MiseUpdater {
                         let (latest_tag, held_back_record) = match lookup {
                             None => (latest_tag, None),
                             Some(lookup) => {
-                                let (outcome, note) = crate::updater::apply_cooldown(
-                                    self.registries.for_source(lookup.source)?,
-                                    &lookup.name,
-                                    current_version,
-                                    &latest_tag,
-                                    None,
-                                    false,
-                                    &options,
-                                )
-                                .await;
+                                let registry = self.registries.for_source(lookup.source)?;
+                                let (outcome, note) = match lookup.dist_tag(&options) {
+                                    Some(tag) => {
+                                        crate::updater::apply_dist_tag_cooldown(
+                                            registry,
+                                            &lookup.name,
+                                            current_version,
+                                            &latest_tag,
+                                            tag,
+                                            &options,
+                                        )
+                                        .await
+                                    }
+                                    None => {
+                                        crate::updater::apply_cooldown(
+                                            registry,
+                                            &lookup.name,
+                                            current_version,
+                                            &latest_tag,
+                                            None,
+                                            false,
+                                            &options,
+                                        )
+                                        .await
+                                    }
+                                };
                                 if let Some(msg) = note {
                                     options.note_cooldown_unavailable(&msg);
                                 }
@@ -604,6 +633,20 @@ impl Updater for MiseUpdater {
                             &latest_tag,
                             options.full_precision,
                         );
+
+                        if let Some(warning) = lookup.as_ref().and_then(|lookup| {
+                            super::dist_tag::lost_prerelease(
+                                tool_name,
+                                lookup.dist_tag(&options)?,
+                                &latest_tag,
+                                current_version,
+                                &new_version,
+                            )
+                        }) {
+                            result.warnings.push(warning);
+                            new_lines.push(line.to_string());
+                            continue;
+                        }
 
                         if new_version != *current_version {
                             // Refuse to write a downgrade (registry path only; pins are intentional).
@@ -1484,5 +1527,89 @@ rust = "1.90.0"
 
         assert_eq!(result.errors.len(), 1);
         assert!(result.errors[0].contains("node"));
+    }
+
+    #[tokio::test]
+    async fn a_short_tool_version_never_loses_the_prerelease_its_dist_tag_names() {
+        for (current, warning) in [
+            ("4", "which '4' does not allow"),
+            ("5", "which '5' does not allow"),
+            ("6", "is not greater than current"),
+        ] {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join(".mise.toml");
+            let original = format!("[tools]\n\"npm:prettier\" = \"{current}\"\n");
+            fs::write(&path, &original).unwrap();
+            let updater = updater_with(vec![(
+                AnnotationSource::Npm,
+                MockRegistry::new("npm")
+                    .with_version("prettier", "3.0.0")
+                    .with_dist_tag("prettier", "next", "5.0.0-rc.1"),
+            )]);
+            let (config, _) = crate::config::UpdConfig::parse_with_warnings(
+                "[npm.dist-tags]\nprettier = \"next\"\n",
+                "test",
+            )
+            .unwrap();
+            let result = updater
+                .update(
+                    &path,
+                    &MockRegistry::new("unused"),
+                    UpdateOptions::new(false, false).with_config(Arc::new(config)),
+                )
+                .await
+                .unwrap();
+
+            assert!(result.updated.is_empty(), "{:?}", result.updated);
+            assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+            assert!(
+                result.warnings[0].contains(warning),
+                "{:?}",
+                result.warnings
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_npm_backend_tool_follows_the_dist_tag_of_its_package() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(".mise.toml");
+        fs::write(
+            &path,
+            "[tools]\n\"npm:prettier\" = \"4.0.0-alpha.1\"\n\"cargo:prettier\" = \"1.0.0\"\n",
+        )
+        .unwrap();
+        let updater = updater_with(vec![
+            (
+                AnnotationSource::Npm,
+                MockRegistry::new("npm")
+                    .with_version("prettier", "3.0.0")
+                    .with_dist_tag("prettier", "next", "4.0.0-alpha.12"),
+            ),
+            (
+                AnnotationSource::Crates,
+                MockRegistry::new("crates").with_version("prettier", "1.1.0"),
+            ),
+        ]);
+        let (config, _) = crate::config::UpdConfig::parse_with_warnings(
+            "[npm.dist-tags]\nprettier = \"next\"\n",
+            "test",
+        )
+        .unwrap();
+        let result = updater
+            .update(
+                &path,
+                &MockRegistry::new("unused"),
+                UpdateOptions::new(false, false).with_config(Arc::new(config)),
+            )
+            .await
+            .unwrap();
+
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[tools]\n\"npm:prettier\" = \"4.0.0-alpha.12\"\n\"cargo:prettier\" = \"1.1.0\"\n"
+        );
     }
 }

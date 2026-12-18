@@ -238,6 +238,7 @@ impl PackageJsonUpdater {
         let mut ignored_packages: Vec<(String, String, String)> = Vec::new();
         let mut pinned_packages: Vec<(String, String, String, String, String, String)> = Vec::new();
         let mut packages_to_check: Vec<(String, String, String, String, String)> = Vec::new();
+        let mut tagged_packages: Vec<(&str, &str, &str, &str)> = Vec::new();
 
         for section in DEPENDENCY_SECTIONS {
             if let Some(deps) = json.get(section).and_then(|v| v.as_object()) {
@@ -380,6 +381,14 @@ impl PackageJsonUpdater {
                                     continue;
                                 }
                             }
+                        }
+
+                        // A configured dist-tag answers "which release" for
+                        // every shape, so it is asked before the shape picks
+                        // a lookup.
+                        if let Some(tag) = options.npm_dist_tag(package) {
+                            tagged_packages.push((section, package, version_str, tag));
+                            continue;
                         }
 
                         // The path after this loop strips the operator off the
@@ -695,6 +704,19 @@ impl PackageJsonUpdater {
                     &version_str,
                     &format!("{}{}", prefix, matched_version),
                 );
+            }
+        }
+
+        let tag_outcomes = join_all(tagged_packages.iter().map(|(_, package, spec, tag)| {
+            super::dist_tag::follow(registry, package, spec, tag, &options)
+        }))
+        .await;
+        for ((section, package, spec, _), outcome) in tagged_packages.into_iter().zip(tag_outcomes)
+        {
+            let line = line_index.line_for(section, package);
+            if let Some(new_spec) = outcome.record(&mut result, package, line) {
+                new_content =
+                    self.update_version_in_content(&new_content, package, spec, &new_spec);
             }
         }
 
@@ -3059,5 +3081,111 @@ mod tests {
             result.unchanged, 0,
             "counting these as checked would let the tick speak for them"
         );
+    }
+
+    fn following(toml: &str) -> UpdateOptions {
+        let (config, _) = crate::config::UpdConfig::parse_with_warnings(toml, "test").unwrap();
+        UpdateOptions::new(false, false).with_config(std::sync::Arc::new(config))
+    }
+
+    async fn update_text(
+        manifest: &str,
+        registry: &MockRegistry,
+        options: UpdateOptions,
+    ) -> (UpdateResult, String) {
+        PackageJsonUpdater::new()
+            .update_content(manifest.to_string(), registry, options)
+            .await
+            .unwrap()
+    }
+
+    fn htmx() -> MockRegistry {
+        MockRegistry::new("npm")
+            .with_version("htmx.org", "2.0.11")
+            .with_version("vue", "3.5.0")
+            .with_dist_tag("htmx.org", "next", "4.0.2")
+            .with_dist_tag("vue", "next", "9.9.9")
+    }
+
+    #[tokio::test]
+    async fn a_dist_tag_moves_its_package_in_every_section_and_no_other() {
+        let manifest = r#"{
+  "dependencies": {
+    "htmx.org": "4.0.0",
+    "vue": "3.4.0"
+  },
+  "peerDependencies": {
+    "htmx.org": ">=4.0.0"
+  }
+}"#;
+        let options = following("[npm.dist-tags]\n\"htmx.org\" = \"next\"\n");
+        let (result, content) = update_text(manifest, &htmx(), options).await;
+
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        assert_eq!(
+            content,
+            manifest
+                .replace("\"4.0.0\"", "\"4.0.2\"")
+                .replace(">=4.0.0", ">=4.0.2")
+                .replace("3.4.0", "3.5.0")
+        );
+        let mut updated = result.updated;
+        updated.sort_by_key(|update| update.3);
+        assert_eq!(
+            updated,
+            vec![
+                ("htmx.org".into(), "4.0.0".into(), "4.0.2".into(), Some(3)),
+                ("vue".into(), "3.4.0".into(), "3.5.0".into(), Some(4)),
+                (
+                    "htmx.org".into(),
+                    ">=4.0.0".into(),
+                    ">=4.0.2".into(),
+                    Some(7)
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn ignore_and_pin_win_over_a_dist_tag() {
+        let manifest = r#"{"dependencies": {"htmx.org": "4.0.0"}}"#;
+        let tag = "[npm.dist-tags]\n\"htmx.org\" = \"next\"\n";
+
+        let options = following(&format!("ignore = [\"htmx.org\"]\n{tag}"));
+        let (result, content) = update_text(manifest, &htmx(), options).await;
+        assert_eq!(result.ignored.len(), 1);
+        assert_eq!(content, manifest);
+
+        let options = following(&format!("[pin]\n\"htmx.org\" = \"4.0.1\"\n{tag}"));
+        let (result, content) = update_text(manifest, &htmx(), options).await;
+        assert_eq!(result.pinned.len(), 1);
+        assert_eq!(content, manifest.replace("4.0.0", "4.0.1"));
+    }
+
+    #[tokio::test]
+    async fn a_dist_tag_respects_the_bump_ceiling() {
+        let manifest = r#"{"dependencies": {"htmx.org": "2.0.11"}}"#;
+        let options = following("[npm.dist-tags]\n\"htmx.org\" = \"next\"\n").with_bump_filter(
+            crate::updater::BumpFilter {
+                major: false,
+                ..Default::default()
+            },
+        );
+        let (result, content) = update_text(manifest, &htmx(), options).await;
+        assert_eq!(result.capped.len(), 1, "{:?}", result.updated);
+        assert_eq!(content, manifest);
+    }
+
+    /// A spec that names no published version has nothing to move, so the tag
+    /// is not even looked up.
+    #[tokio::test]
+    async fn a_dist_tag_leaves_a_spec_without_a_version_alone() {
+        let manifest = r#"{"dependencies": {"htmx.org": "latest"}}"#;
+        let options = following("[npm.dist-tags]\n\"htmx.org\" = \"next\"\n");
+        let registry = MockRegistry::new("npm");
+        let (result, content) = update_text(manifest, &registry, options).await;
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(content, manifest);
     }
 }

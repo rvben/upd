@@ -376,6 +376,16 @@ impl<R: Registry> Registry for CachedRegistry<R> {
         Ok(version)
     }
 
+    async fn get_dist_tag_version(&self, package: &str, tag: &str) -> Result<String> {
+        let cache_key = VersionQuery::DistTag(tag).cache_key(package);
+        if let Some(v) = self.cache_get(&cache_key) {
+            return Ok(v);
+        }
+        let version = self.inner.get_dist_tag_version(package, tag).await?;
+        self.cache_set(&cache_key, &version);
+        Ok(version)
+    }
+
     async fn revalidate_version(
         &self,
         package: &str,
@@ -1244,6 +1254,39 @@ mod forwarding_tests {
             refs,
             vec!["v4.2.0", "v4", "v3"],
             "CachedRegistry must forward list_ref_names to the inner registry"
+        );
+    }
+
+    /// Each tag is an entry of its own, apart from the package's latest.
+    #[tokio::test]
+    async fn cached_registry_forwards_and_caches_dist_tags_per_tag() {
+        let inner = MockRegistry::new("npm")
+            .with_version("htmx.org", "2.0.11")
+            .with_dist_tag("htmx.org", "next", "4.0.2")
+            .with_dist_tag("htmx.org", "beta", "5.0.0-beta.1");
+        let cache = Cache::new_shared();
+        let cached = CachedRegistry::new(inner, cache.clone(), true);
+
+        assert_eq!(
+            cached.get_latest_version("htmx.org").await.unwrap(),
+            "2.0.11"
+        );
+        for (tag, version) in [("next", "4.0.2"), ("beta", "5.0.0-beta.1")] {
+            assert_eq!(
+                cached.get_dist_tag_version("htmx.org", tag).await.unwrap(),
+                version
+            );
+        }
+        assert!(cached.get_dist_tag_version("htmx.org", "rc").await.is_err());
+
+        let offline = CachedRegistry::new(MockRegistry::new("npm"), cache, true);
+        assert_eq!(
+            offline
+                .get_dist_tag_version("htmx.org", "next")
+                .await
+                .unwrap(),
+            "4.0.2",
+            "a second lookup is served from the cache"
         );
     }
 

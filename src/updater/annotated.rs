@@ -6,7 +6,8 @@ pub(crate) mod checksum;
 
 use super::{
     CooldownOutcome, FileType, OwnsLines, ParsedDependency, PendingVersion, UpdateOptions,
-    UpdateResult, Updater, apply_cooldown, downgrade_warning, read_file_safe, write_file_atomic,
+    UpdateResult, Updater, apply_cooldown, apply_dist_tag_cooldown, downgrade_warning,
+    read_file_safe, write_file_atomic,
 };
 use crate::align::compare_versions;
 use crate::annotation::{
@@ -191,6 +192,14 @@ pub fn selection_reaches_annotations(langs: &[Lang]) -> bool {
     AnnotationSource::ALL
         .iter()
         .any(|source| lang_selected(langs, *source))
+}
+
+/// The dist-tag an annotated line follows. Only npm has them, so a package of
+/// the same name on another registry is not affected.
+fn dist_tag<'a>(options: &'a UpdateOptions, line: &AnnotatedLine) -> Option<&'a str> {
+    (line.source == AnnotationSource::Npm)
+        .then(|| options.npm_dist_tag(&line.package))
+        .flatten()
 }
 
 /// Match the current token's precision unless the caller asked for full
@@ -735,7 +744,9 @@ impl AnnotatedUpdater {
             .iter()
             .map(|line| async {
                 let registry = self.registries.for_source(line.source)?;
-                if is_prerelease_token(&line.version, line.source.lang()) {
+                if let Some(tag) = dist_tag(&options, line) {
+                    registry.get_dist_tag_version(&line.package, tag).await
+                } else if is_prerelease_token(&line.version, line.source.lang()) {
                     registry
                         .get_latest_version_including_prereleases(&line.package)
                         .await
@@ -841,7 +852,11 @@ impl AnnotatedUpdater {
                         continue;
                     }
                     let current_is_prerelease = is_prerelease_token(&line.version, lang);
-                    if current_is_prerelease && !is_prerelease_token(&resolved, lang) {
+                    let tag = dist_tag(&options, line);
+                    if tag.is_none()
+                        && current_is_prerelease
+                        && !is_prerelease_token(&resolved, lang)
+                    {
                         // No newer prerelease exists. Promoting the user to a
                         // stable release is not what they asked for, and it is
                         // silent in RequirementsUpdater too.
@@ -858,16 +873,31 @@ impl AnnotatedUpdater {
                             continue;
                         }
                     };
-                    let (outcome, note) = apply_cooldown(
-                        registry,
-                        &line.package,
-                        &line.version,
-                        &resolved,
-                        None,
-                        current_is_prerelease,
-                        &options,
-                    )
-                    .await;
+                    let (outcome, note) = match tag {
+                        Some(tag) => {
+                            apply_dist_tag_cooldown(
+                                registry,
+                                &line.package,
+                                &line.version,
+                                &resolved,
+                                tag,
+                                &options,
+                            )
+                            .await
+                        }
+                        None => {
+                            apply_cooldown(
+                                registry,
+                                &line.package,
+                                &line.version,
+                                &resolved,
+                                None,
+                                current_is_prerelease,
+                                &options,
+                            )
+                            .await
+                        }
+                    };
                     if let Some(msg) = note {
                         options.note_cooldown_unavailable(&msg);
                     }
@@ -898,6 +928,18 @@ impl AnnotatedUpdater {
 
                     let target =
                         choose_write_value(&line.version, &resolved, options.full_precision);
+                    if let Some(warning) = tag.and_then(|tag| {
+                        super::dist_tag::lost_prerelease(
+                            &line.package,
+                            tag,
+                            &resolved,
+                            &line.version,
+                            &target,
+                        )
+                    }) {
+                        result.warnings.push(warning);
+                        continue;
+                    }
                     if target == line.version {
                         if self
                             .resolve_checksums(
@@ -2366,5 +2408,72 @@ mod tests {
             ],
             "the malformed third line is dropped from the dependency list by both"
         );
+    }
+
+    fn following_next(package: &str) -> UpdateOptions {
+        let (config, _) = crate::config::UpdConfig::parse_with_warnings(
+            &format!("[npm.dist-tags]\n\"{package}\" = \"next\"\n"),
+            "test",
+        )
+        .unwrap();
+        UpdateOptions::new(false, false).with_config(Arc::new(config))
+    }
+
+    #[tokio::test]
+    async fn an_npm_line_follows_its_dist_tag_from_a_prerelease_to_a_stable_release() {
+        let set = set_with(
+            AnnotationSource::Npm,
+            MockRegistry::new("npm")
+                .with_version("thing", "2.0.0")
+                .with_dist_tag("thing", "next", "4.0.2"),
+        );
+        let original = "THING ?= 4.0.0-rc.1  # upd: npm thing\n";
+        let (result, written) = run(original, set, following_next("thing")).await;
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(written, "THING ?= 4.0.2  # upd: npm thing\n");
+    }
+
+    #[tokio::test]
+    async fn a_short_version_never_loses_the_prerelease_its_dist_tag_names() {
+        for (current, full_precision, expected) in [
+            ("4.0", false, "4.0"),
+            ("5.0", false, "5.0"),
+            ("4.0", true, "5.0.0-rc.1"),
+            ("4.0.0", false, "5.0.0-rc.1"),
+        ] {
+            let set = set_with(
+                AnnotationSource::Npm,
+                MockRegistry::new("npm")
+                    .with_version("thing", "2.0.0")
+                    .with_dist_tag("thing", "next", "5.0.0-rc.1"),
+            );
+            let mut options = following_next("thing");
+            options.full_precision = full_precision;
+            let line = |version: &str| format!("THING ?= {version}  # upd: npm thing\n");
+            let (result, written) = run(&line(current), set, options).await;
+            assert_eq!(written, line(expected));
+            assert_eq!(
+                result.warnings.iter().any(|w| w.contains("5.0.0-rc.1")),
+                current == expected,
+                "{current}: {:?}",
+                result.warnings
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dist_tag_does_not_reach_the_same_name_on_another_registry() {
+        let set = set_with(
+            AnnotationSource::PyPi,
+            MockRegistry::new("pypi").with_version("thing", "2.0.0"),
+        );
+        let (result, written) = run(
+            "THING ?= 1.0.0  # upd: pypi thing\n",
+            set,
+            following_next("thing"),
+        )
+        .await;
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(written, "THING ?= 2.0.0  # upd: pypi thing\n");
     }
 }

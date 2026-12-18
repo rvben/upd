@@ -203,6 +203,9 @@ Version specifiers keep their shape when updated:
 - Specifiers that name no registry version (`*`, `latest`, `workspace:*`,
   `file:../local`, `github:owner/repo`, Git URLs) are skipped.
 
+To follow a dist-tag other than `latest` for a package, set it under
+[`[npm.dist-tags]`](configuration.md#following-an-npm-dist-tag).
+
 ## Deno
 
 - `deno.json`, `deno.jsonc`: the top-level `"imports"` import map, the

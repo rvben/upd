@@ -7,6 +7,7 @@ use reqwest::Client;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::io::BufRead;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -36,14 +37,9 @@ pub struct NpmRegistry {
 #[derive(Debug, Deserialize)]
 struct NpmAbbreviatedResponse {
     #[serde(rename = "dist-tags")]
-    dist_tags: DistTags,
+    dist_tags: HashMap<String, Option<String>>,
     /// Version keys only (we parse them dynamically to avoid large struct)
     versions: Value,
-}
-
-#[derive(Debug, Deserialize)]
-struct DistTags {
-    latest: Option<String>,
 }
 
 /// Per-version metadata from the full npm package document.
@@ -521,7 +517,7 @@ impl Registry for NpmRegistry {
         let data = self.fetch_package_with_scope_resolution(package).await?;
 
         // Use the 'latest' dist-tag (this is the authoritative answer from npm)
-        if let Some(latest) = &data.dist_tags.latest
+        if let Some(Some(latest)) = data.dist_tags.get("latest")
             && let Ok(v) = semver::Version::parse(latest)
             && v.pre.is_empty()
         {
@@ -588,6 +584,19 @@ impl Registry for NpmRegistry {
             package,
             constraints
         ))
+    }
+
+    async fn get_dist_tag_version(&self, package: &str, tag: &str) -> Result<String> {
+        let data = self.fetch_package_with_scope_resolution(package).await?;
+        let version = data.dist_tags.get(tag).cloned().flatten().ok_or_else(|| {
+            anyhow!(
+                "the registry has no dist-tag '{tag}' for this package \
+                 (`npm dist-tag ls {package}` lists the ones it has)"
+            )
+        })?;
+        semver::Version::parse(&version)
+            .map_err(|e| anyhow!("dist-tag '{tag}' names '{version}', not a version: {e}"))?;
+        Ok(version)
     }
 
     // Publication timestamps come from the registry's own upload metadata.
@@ -1119,5 +1128,37 @@ mod tests {
         let result = NpmRegistry::get_scoped_registry_url("@unknown/package");
         // Result depends on local .npmrc files, but shouldn't crash
         let _ = result;
+    }
+
+    #[tokio::test]
+    async fn a_dist_tag_is_read_verbatim_and_a_missing_one_is_an_error() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/widget"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "dist-tags": {"latest": "2.0.0", "next": "4.0.0-rc.1", "odd": "soon"},
+                    "versions": {"2.0.0": {}, "4.0.0-rc.1": {}, "5.0.0-dev.1": {}},
+                })),
+            )
+            .mount(&server)
+            .await;
+        let registry = NpmRegistry::with_registry_url(server.uri());
+
+        assert_eq!(
+            registry
+                .get_dist_tag_version("widget", "next")
+                .await
+                .unwrap(),
+            "4.0.0-rc.1"
+        );
+        let missing = registry.get_dist_tag_version("widget", "beta").await;
+        let message = missing.unwrap_err().to_string();
+        assert!(message.contains("no dist-tag 'beta'"), "{message}");
+        assert!(
+            registry
+                .get_dist_tag_version("widget", "odd")
+                .await
+                .is_err()
+        );
     }
 }

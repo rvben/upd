@@ -298,6 +298,8 @@ impl DenoUpdater {
         let mut pinned_entries: Vec<(String, String, ParsedSpecifier, String, String)> = Vec::new();
         // (key, value, specifier)
         let mut to_check: Vec<(String, String, ParsedSpecifier)> = Vec::new();
+        // (key, value, specifier, range, dist-tag)
+        let mut tagged: Vec<(&String, &String, ParsedSpecifier, String, &str)> = Vec::new();
 
         for (key, value) in &imports {
             let Some(spec) = parse_specifier(value) else {
@@ -389,6 +391,16 @@ impl DenoUpdater {
                 continue;
             }
 
+            // JSR has no dist-tags, so a configured one speaks only for the
+            // npm package of that name.
+            if spec.scheme == Scheme::Npm
+                && classify(&range) != SpecShape::NoVersion
+                && let Some(tag) = options.npm_dist_tag(&spec.package)
+            {
+                tagged.push((key, value, spec, range, tag));
+                continue;
+            }
+
             match classify(&range) {
                 SpecShape::Unsupported => {
                     result.errors.push(unreadable_error(&spec.package, &range));
@@ -432,6 +444,22 @@ impl DenoUpdater {
                     &new_content,
                     &key,
                     &value,
+                    &spec.rebuild(&new_range),
+                );
+            }
+        }
+
+        let tag_outcomes = join_all(tagged.iter().map(|(_, _, spec, range, tag)| {
+            super::dist_tag::follow(npm, &spec.package, range, tag, &options)
+        }))
+        .await;
+        for ((key, value, spec, _, _), outcome) in tagged.into_iter().zip(tag_outcomes) {
+            let line = line_for_import(&content, key);
+            if let Some(new_range) = outcome.record(&mut result, &spec.package, line) {
+                new_content = self.update_specifier_in_content(
+                    &new_content,
+                    key,
+                    value,
                     &spec.rebuild(&new_range),
                 );
             }
@@ -1401,6 +1429,39 @@ mod tests {
                 "  \"imports\": {\n    \"@std/path\": \"jsr:@std/path@^1.2.0\"",
                 1
             )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dist_tag_moves_npm_imports_and_leaves_jsr_ones_on_latest() {
+        let manifest = r#"{
+  "imports": {
+    "lib": "npm:@scope/lib@4.0.0/sub",
+    "jsr-lib": "jsr:@scope/lib@1.0.0"
+  }
+}"#;
+        let (config, _) = crate::config::UpdConfig::parse_with_warnings(
+            "[npm.dist-tags]\n\"@scope/lib\" = \"next\"\n",
+            "test",
+        )
+        .unwrap();
+        let npm = MockRegistry::new("npm")
+            .with_version("@scope/lib", "2.0.0")
+            .with_dist_tag("@scope/lib", "next", "5.0.0-rc.1");
+        let (result, content) = update_with(
+            manifest,
+            jsr_mock(&[("@scope/lib", "1.2.0")]),
+            npm,
+            UpdateOptions::new(true, false).with_config(Arc::new(config)),
+        )
+        .await;
+
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(
+            content,
+            manifest
+                .replace("lib@4.0.0/sub", "lib@5.0.0-rc.1/sub")
+                .replace("lib@1.0.0", "lib@1.2.0")
         );
     }
 }
