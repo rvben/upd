@@ -54,15 +54,23 @@ impl ReqSpec {
     /// Handles `1.0`, `^1.0`, `~1.0`, `>=1.0`, `=1.0`, `>=1.0, <2.0` and
     /// `<2.0, >=1.0`. A requirement with no readable version, such as `*`,
     /// records an empty floor at the first digit so it reads as versionless,
-    /// and is never raisable: there is no version in it to move.
+    /// and is never raisable: there is no version in it to move. Neither is
+    /// a wildcard such as `1.0.*` or `1.x`: it admits a whole range rather
+    /// than naming one release, and writing a release over it turns the
+    /// range's ceiling into a caret's.
     fn parse(version_req: &str) -> Self {
         let text = version_req.trim().to_string();
         match specifier_floor(&text, 0) {
-            Some(floor) => Self {
-                text,
-                floor: floor.range,
-                raisable: floor.raisable,
-            },
+            Some(floor) => {
+                let wildcard = text[floor.range.clone()]
+                    .split('.')
+                    .any(|part| matches!(part, "*" | "x" | "X"));
+                Self {
+                    text,
+                    floor: floor.range,
+                    raisable: floor.raisable && !wildcard,
+                }
+            }
             None => {
                 let start = text
                     .find(|c: char| c.is_ascii_digit())
@@ -1106,7 +1114,18 @@ mod tests {
         assert_eq!(star.version(), "");
         assert_eq!(star.with_version("1.5.0"), None);
 
-        for req in ["<2.0", "<=2.0", ">1.0", ">1.0, <2.0", "<2.0, >1.0"] {
+        for req in [
+            "<2.0",
+            "<=2.0",
+            ">1.0",
+            ">1.0, <2.0",
+            "<2.0, >1.0",
+            "1.0.*",
+            "1.*",
+            "1.x",
+            "1.2.X",
+            "=1.0.*",
+        ] {
             assert_eq!(ReqSpec::parse(req).with_version("1.5.0"), None, "{req}");
         }
 
@@ -1481,6 +1500,54 @@ serde = "*"
         let content = fs::read_to_string(file.path()).unwrap();
         assert!(content.contains(r#"anyhow = "<2.0""#), "{content}");
         assert!(content.contains(r#"serde = "*""#), "{content}");
+    }
+
+    /// A wildcard admits a whole range, so it names no one release to carry
+    /// forward. Writing the newest release over it turns `1.0.*` (below 1.1)
+    /// into `1.0.230`, a caret requirement that admits every 1.x release, so
+    /// it is read and reported instead.
+    #[tokio::test]
+    async fn a_wildcard_requirement_is_reported_and_never_rewritten() {
+        let mut file = NamedTempFile::with_suffix(".toml").unwrap();
+        write!(
+            file,
+            r#"[dependencies]
+serde = "1.0.*"
+regex = "1.*"
+libc = "0.1.*"
+log = "0.4.x"
+"#
+        )
+        .unwrap();
+
+        let registry = MockRegistry::new("crates.io")
+            .with_version("serde", "1.0.230")
+            .with_version("regex", "1.13.0")
+            .with_version("libc", "0.2.191")
+            .with_version("log", "0.4.29");
+
+        let result = CargoTomlUpdater::new()
+            .update(file.path(), &registry, UpdateOptions::new(false, false))
+            .await
+            .unwrap();
+
+        assert!(result.updated.is_empty(), "{:?}", result.updated);
+        assert_eq!(result.unchanged, 3, "three wildcards admit their newest");
+        assert_eq!(
+            result.warnings,
+            vec![unrewritable_warning("libc", "0.2.191", "0.1.*")]
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+
+        let content = fs::read_to_string(file.path()).unwrap();
+        for line in [
+            r#"serde = "1.0.*""#,
+            r#"regex = "1.*""#,
+            r#"libc = "0.1.*""#,
+            r#"log = "0.4.x""#,
+        ] {
+            assert!(content.contains(line), "{content}");
+        }
     }
 
     /// A ceiling has frozen the crate below the newest major, and upd says so

@@ -292,6 +292,7 @@ a package, use `[pin]` or `ignore` in `.updrc.toml`.
 | `~2.0.0` | Keeps the existing tilde constraint’s ceiling |
 | `==2.0.0` | Updates the exact pin; an exact pin is not a freeze |
 | `==2.0.*` | Checks and reports the series without rewriting it |
+| `1.0.*` (Cargo) | Checks and reports the series without rewriting it |
 
 [Full constraint behavior](https://github.com/rvben/upd/blob/main/docs/versions.md#version-constraints), including npm
 range shapes, Python bump labels and opt-in specifier normalization. Partial npm ranges such as `^1.2` can move

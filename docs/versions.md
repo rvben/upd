@@ -15,6 +15,7 @@
 | `>=2.0` | Updates to any version >= 2.0 |
 | `==2.0.0` | Updates the exact pin to the latest version (e.g. `==2.0.0` → `==3.1.5`). To freeze a package, use `[pin]` or `ignore` in `.updrc.toml`. |
 | `==2.0.*` | Never rewritten. A PEP 440 prefix match names a series, not a release. See [Bounds that are not floors](#bounds-that-are-not-floors). |
+| `1.0.*` | Never rewritten. A Cargo wildcard names a series, not a release. See [Bounds that are not floors](#bounds-that-are-not-floors). |
 
 An update moves the **lower bound** and leaves every other clause where the
 author wrote it, so `>=1.0, <2.0` becomes `>=1.5.0, <2.0`. A constraint is an
@@ -79,6 +80,13 @@ by the table above. `pyyaml==6.*` with 6.0.3 published is up to date, and
 `rich==13.7.*` with 15.0.0 published is a warning. `[pin]` and `upd align`
 answer the same way: neither writes a release into a specifier that has nowhere
 to hold one, and the pin reports an error rather than a rewrite.
+
+A Cargo wildcard is a series in the same sense. `serde = "1.0.*"` admits every
+1.0.x release and nothing from 1.1, and writing the newest release over it would
+give `"1.0.230"`, a caret requirement that admits every 1.x release. `1.0.*`,
+`1.*` and `1.x` are therefore checked and reported, never rewritten:
+`regex = "1.*"` with 1.13.0 published is up to date, and `libc = "0.1.*"` with
+0.2.191 published is a warning.
 
 ## Annotated Version Pins
 
