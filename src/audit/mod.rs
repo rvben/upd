@@ -347,19 +347,23 @@ impl OsvClient {
         for chunk in uncached.chunks(BATCH_SIZE) {
             match self.query_batch(chunk).await {
                 Ok(batch_results) => {
-                    for (package, mut vulns) in batch_results {
+                    for (package, mut vulns, detail_errors) in batch_results {
                         let key = AuditKey::new(
                             package.ecosystem.as_str(),
                             &package.name,
                             &package.version,
                         );
 
-                        // Write back to cache before sorting/consuming.
-                        if let Some(c) = cache
+                        // Write back to cache before sorting/consuming. An
+                        // advisory read without its details is not cached, so
+                        // the next run asks again instead of reusing the gap.
+                        if detail_errors.is_empty()
+                            && let Some(c) = cache
                             && let Ok(mut guard) = c.lock()
                         {
                             guard.set(&key, vulns.clone());
                         }
+                        result.errors.extend(detail_errors);
 
                         if vulns.is_empty() {
                             result.safe_count += 1;
@@ -389,7 +393,7 @@ impl OsvClient {
     async fn query_batch(
         &self,
         packages: &[Package],
-    ) -> Result<Vec<(Package, Vec<Vulnerability>)>> {
+    ) -> Result<Vec<(Package, Vec<Vulnerability>, Vec<String>)>> {
         let queries: Vec<OsvQuery> = packages
             .iter()
             .map(|p| OsvQuery {
@@ -440,40 +444,49 @@ impl OsvClient {
             .map(|(i, osv_result)| {
                 let package = packages[i].clone();
                 async move {
-                    let vulns = self
+                    let (vulns, errors) = self
                         .fetch_vulnerability_details(&osv_result.vulns, &package)
                         .await;
-                    (i, package, vulns)
+                    (i, package, vulns, errors)
                 }
             })
             .buffer_unordered(MAX_CONCURRENT_PACKAGES)
             .collect()
             .await;
-        results.sort_unstable_by_key(|(i, _, _)| *i);
+        results.sort_unstable_by_key(|(i, ..)| *i);
         Ok(results
             .into_iter()
-            .map(|(_, package, vulns)| (package, vulns))
+            .map(|(_, package, vulns, errors)| (package, vulns, errors))
             .collect())
     }
 
-    /// Fetch full vulnerability details for a list of vulnerability IDs (in parallel)
+    /// Fetch full vulnerability details for a list of vulnerability IDs (in
+    /// parallel). An advisory whose details cannot be read is still returned,
+    /// by ID alone, so the package stays reported as affected; the second
+    /// value names each such advisory, because its fix and severity are then
+    /// unknown rather than absent.
     async fn fetch_vulnerability_details(
         &self,
         vuln_refs: &[OsvVulnRef],
         package: &Package,
-    ) -> Vec<Vulnerability> {
+    ) -> (Vec<Vulnerability>, Vec<String>) {
         // Owned IDs keep the nested request stream Send for spawned callers.
         let ids: Vec<_> = vuln_refs
             .iter()
             .map(|vuln_ref| vuln_ref.id.clone())
             .collect();
-        stream::iter(ids)
+        let fetched: Vec<_> = stream::iter(ids)
             .map(|id| async move {
                 match self.fetch_vuln_by_id(&id, package).await {
-                    Ok(vuln) => vuln,
-                    Err(_) => {
-                        // If we can't fetch details, create a minimal entry
-                        Vulnerability {
+                    Ok(vuln) => (vuln, None),
+                    Err(e) => {
+                        let error = format!(
+                            "Could not read advisory {id} for {}/{} {}: {e:#}",
+                            package.ecosystem.as_str(),
+                            package.name,
+                            package.version
+                        );
+                        let vuln = Vulnerability {
                             id: id.clone(),
                             summary: None,
                             severity: None,
@@ -482,13 +495,23 @@ impl OsvClient {
                             aliases: Vec::new(),
                             source: advisory_source(&id),
                             affected: Vec::new(),
-                        }
+                        };
+                        (vuln, Some(error))
                     }
                 }
             })
             .buffer_unordered(MAX_CONCURRENT_REQUESTS)
             .collect()
-            .await
+            .await;
+        let mut errors = Vec::new();
+        let vulns = fetched
+            .into_iter()
+            .map(|(vuln, error)| {
+                errors.extend(error);
+                vuln
+            })
+            .collect();
+        (vulns, errors)
     }
 
     /// Fetch vulnerability details by ID
@@ -1656,6 +1679,52 @@ mod tests {
                 .fixed_version
                 .as_deref(),
             Some("2.31.0")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_advisory_whose_details_stay_unreadable_is_an_error_and_not_cached() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/querybatch"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{"vulns": [{"id": "GHSA-transient"}]}]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/vulns/GHSA-transient"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(u64::from(crate::registry::RetryPolicy::REGISTRY.attempts))
+            .mount(&server)
+            .await;
+
+        let cache = cache::AuditCache::new_shared();
+        let client = OsvClient::with_base_url(server.uri());
+        let audit = client
+            .check_packages_cached(&one_package(), Some(&cache), false)
+            .await
+            .unwrap();
+
+        assert_eq!(audit.errors.len(), 1, "{:?}", audit.errors);
+        let err = &audit.errors[0];
+        assert!(
+            err.contains("GHSA-transient") && err.contains("requests") && err.contains("503"),
+            "the error must name the advisory, the package and the cause: {err}"
+        );
+        assert_eq!(
+            audit.vulnerable.len(),
+            1,
+            "the advisory is still known to affect the package"
+        );
+        assert_eq!(audit.safe_count, 0);
+        let key = cache::AuditKey::new("PyPI", "requests", "2.0.0");
+        assert!(
+            cache.lock().unwrap().get(&key).is_none(),
+            "an advisory read without its details must not be cached"
         );
     }
 

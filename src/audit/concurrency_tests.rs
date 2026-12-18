@@ -193,7 +193,12 @@ async fn results_keep_package_order_scoped_fixes_and_detail_failure_fallback() {
         .await;
     let client = OsvClient::with_base_url(server.uri());
     let result = client.check_packages(&packages(4)).await.unwrap();
-    assert!(result.errors.is_empty());
+    assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+    assert!(
+        result.errors[0].contains("FAILED") && result.errors[0].contains("pkg-3"),
+        "an unreadable advisory is reported, not passed over: {:?}",
+        result.errors
+    );
     assert_eq!(result.safe_count, 1);
     assert_eq!(
         result
