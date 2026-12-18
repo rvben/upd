@@ -29,7 +29,7 @@ pub use jsr::JsrRegistry;
 pub use mock::MockRegistry;
 pub use npm::{NpmCredentials, NpmRegistry, NpmrcConfig, read_npmrc_config};
 pub use nuget::NuGetRegistry;
-pub use pypi::{MultiPyPiRegistry, PyPiCredentials, PyPiRegistry};
+pub use pypi::{IndexEntry, MultiPyPiRegistry, PyPiCredentials, PyPiRegistry};
 pub use rubygems::RubyGemsRegistry;
 pub use terraform::TerraformRegistry;
 

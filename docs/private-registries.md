@@ -60,6 +60,8 @@ output are never included in diagnostics or written to disk.
 export UV_DEFAULT_INDEX=https://my-private-pypi.com/simple
 export UV_INDEX_USERNAME=myuser
 export UV_INDEX_PASSWORD=mypassword
+# A named default index (UV_DEFAULT_INDEX="internal=https://...") takes the
+# credentials uv scopes to that name, as UV_INDEX entries below do.
 
 # Extra indexes, consulted after the default index for packages it does not
 # carry. A named entry uses the credentials uv scopes to that name.

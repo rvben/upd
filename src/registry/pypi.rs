@@ -132,7 +132,7 @@ impl PyPiRegistry {
     /// Convert a Simple API URL to JSON API URL format
     /// Strips "/simple" suffix since JSON API uses base path + /{package}/json
     /// e.g., "https://example.com/repository/pypi/simple" -> "https://example.com/repository/pypi"
-    fn normalize_index_url(url: &str) -> String {
+    pub fn normalize_index_url(url: &str) -> String {
         let trimmed = url.trim_end_matches('/');
         if let Some(stripped) = trimmed.strip_suffix("/simple") {
             stripped.to_string()
@@ -190,32 +190,29 @@ impl PyPiRegistry {
         Self { client, index_url }
     }
 
-    /// Detect custom index URL from environment or config
-    /// Automatically converts Simple API URLs to JSON API format
+    /// Detect the custom default index from environment or config.
     /// Checks (in order): env vars, pip.conf/pip.ini files. `UV_DEFAULT_INDEX`
-    /// is uv's current name for the deprecated `UV_INDEX_URL` and answers first.
-    pub fn detect_index_url() -> Option<String> {
-        // Check environment variables in order of precedence
-        for var in [
-            "UV_DEFAULT_INDEX",
-            "UV_INDEX_URL",
-            "PIP_INDEX_URL",
-            "PYTHON_INDEX_URL",
-        ] {
+    /// is uv's current name for the deprecated `UV_INDEX_URL` and answers
+    /// first; like a `UV_INDEX` entry it may name its index
+    /// (`internal=https://...`).
+    pub fn detect_default_index() -> Option<IndexEntry> {
+        if let Ok(value) = std::env::var("UV_DEFAULT_INDEX")
+            && !value.trim().is_empty()
+        {
+            return Some(IndexEntry::from_uv(value.trim()));
+        }
+        for var in ["UV_INDEX_URL", "PIP_INDEX_URL", "PYTHON_INDEX_URL"] {
             if let Ok(url) = std::env::var(var)
                 && !url.is_empty()
             {
-                return Some(Self::normalize_index_url(&url));
+                return Some(IndexEntry { name: None, url });
             }
         }
 
         // Check pip.conf/pip.ini files
-        let pip_config = read_pip_config();
-        if let Some(url) = pip_config.index_url {
-            return Some(Self::normalize_index_url(&url));
-        }
-
-        None
+        read_pip_config()
+            .index_url
+            .map(|url| IndexEntry { name: None, url })
     }
 
     /// Create a registry from a URL that may contain embedded credentials
@@ -809,12 +806,29 @@ impl Default for PyPiRegistry {
     }
 }
 
-/// An extra index from the environment or pip configuration, with the name
-/// uv scopes its credentials to when the entry carries one.
+/// An index from the environment or pip configuration, with the name uv
+/// scopes its credentials to when the entry carries one.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExtraIndex {
+pub struct IndexEntry {
     pub name: Option<String>,
     pub url: String,
+}
+
+impl IndexEntry {
+    /// Read a uv index entry, `[name=]url`. A prefix holding ':' or '/' is
+    /// part of the URL (a query string's '='), not a name.
+    fn from_uv(entry: &str) -> Self {
+        match entry.split_once('=') {
+            Some((name, url)) if !name.contains([':', '/']) => Self {
+                name: Some(name.to_owned()),
+                url: url.to_owned(),
+            },
+            _ => Self {
+                name: None,
+                url: entry.to_owned(),
+            },
+        }
+    }
 }
 
 impl PyPiRegistry {
@@ -823,14 +837,11 @@ impl PyPiRegistry {
     /// newline separated). A `UV_INDEX` entry may name its index
     /// (`internal=https://...`), and the name selects the
     /// `UV_INDEX_<NAME>_USERNAME` / `_PASSWORD` credentials uv would use.
-    pub fn detect_extra_indexes() -> Vec<ExtraIndex> {
-        let mut indexes: Vec<ExtraIndex> = Vec::new();
-        let mut push = |name: Option<&str>, url: &str| {
-            if !url.is_empty() && !indexes.iter().any(|known| known.url == url) {
-                indexes.push(ExtraIndex {
-                    name: name.map(str::to_owned),
-                    url: url.to_owned(),
-                });
+    pub fn detect_extra_indexes() -> Vec<IndexEntry> {
+        let mut indexes: Vec<IndexEntry> = Vec::new();
+        let mut push = |entry: IndexEntry| {
+            if !entry.url.is_empty() && !indexes.iter().any(|known| known.url == entry.url) {
+                indexes.push(entry);
             }
         };
 
@@ -839,19 +850,21 @@ impl PyPiRegistry {
             if let Ok(value) = std::env::var(var) {
                 for entry in value.split([' ', '\n']) {
                     let trimmed = entry.trim();
-                    match trimmed.split_once('=') {
-                        Some((name, url)) if var == "UV_INDEX" && !name.contains([':', '/']) => {
-                            push(Some(name), url)
+                    push(if var == "UV_INDEX" {
+                        IndexEntry::from_uv(trimmed)
+                    } else {
+                        IndexEntry {
+                            name: None,
+                            url: trimmed.to_owned(),
                         }
-                        _ => push(None, trimmed),
-                    }
+                    });
                 }
             }
         }
 
         // Also check pip.conf/pip.ini files
         for url in read_pip_config().extra_index_urls {
-            push(None, &url);
+            push(IndexEntry { name: None, url });
         }
 
         indexes
@@ -873,7 +886,7 @@ impl MultiPyPiRegistry {
 
     /// Create from a primary registry and the extra indexes the environment
     /// names, each carrying the credentials scoped to its name.
-    pub fn from_primary_and_extra_indexes(primary: PyPiRegistry, extras: Vec<ExtraIndex>) -> Self {
+    pub fn from_primary_and_extra_indexes(primary: PyPiRegistry, extras: Vec<IndexEntry>) -> Self {
         let mut registries: Vec<Arc<PyPiRegistry>> = vec![Arc::new(primary)];
         for extra in extras {
             registries.push(Arc::new(PyPiRegistry::from_named_url(
@@ -2095,7 +2108,7 @@ mod tests {
             );
         }
 
-        let primary = PyPiRegistry::detect_index_url();
+        let primary = PyPiRegistry::detect_default_index();
         let extras = extra_urls();
 
         // SAFETY: Cleanup
@@ -2105,8 +2118,8 @@ mod tests {
         }
 
         assert_eq!(
-            primary.as_deref(),
-            Some(PyPiRegistry::normalize_index_url("https://default.example/simple").as_str())
+            primary.map(|index| index.url).as_deref(),
+            Some("https://default.example/simple")
         );
         assert_eq!(
             extras,
@@ -2128,7 +2141,7 @@ mod tests {
             std::env::set_var("UV_DEFAULT_INDEX", "https://default.example/simple");
         }
 
-        let primary = PyPiRegistry::detect_index_url();
+        let primary = PyPiRegistry::detect_default_index();
 
         // SAFETY: Cleanup
         unsafe {
@@ -2137,8 +2150,8 @@ mod tests {
         }
 
         assert_eq!(
-            primary.as_deref(),
-            Some(PyPiRegistry::normalize_index_url("https://default.example/simple").as_str())
+            primary.map(|index| index.url).as_deref(),
+            Some("https://default.example/simple")
         );
     }
 

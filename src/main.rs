@@ -41,8 +41,8 @@ use upd::package_filter::PackageFilter;
 use upd::path_display::display_path;
 use upd::registry::{
     CratesIoRegistry, DockerRegistry, GitHubReleasesRegistry, GoProxyRegistry, GradleRegistry,
-    JsrRegistry, MultiPyPiRegistry, NpmRegistry, NuGetRegistry, PyPiRegistry, RubyGemsRegistry,
-    TerraformRegistry,
+    IndexEntry, JsrRegistry, MultiPyPiRegistry, NpmRegistry, NuGetRegistry, PyPiRegistry,
+    RubyGemsRegistry, TerraformRegistry,
 };
 use upd::updater::{
     ActionShaUpdate, AnnotatedUpdater, BumpFilter, BumpKind, CargoTomlUpdater, CsprojUpdater,
@@ -5118,13 +5118,24 @@ pub(crate) fn build_audit_packages(
 /// credentials configured for the index. `announce` says whether
 /// authenticated access and extra indexes are worth a verbose line.
 fn pypi_registry(announce: bool) -> MultiPyPiRegistry {
-    let index_url =
-        PyPiRegistry::detect_index_url().unwrap_or_else(|| "https://pypi.org".to_string());
-    let credentials = PyPiRegistry::detect_credentials(&index_url);
-    if announce && credentials.is_some() {
-        eprintln!("{}", "Using authenticated PyPI access".cyan());
-    }
-    let primary = PyPiRegistry::with_index_url_and_credentials(index_url, credentials);
+    let primary = match PyPiRegistry::detect_default_index() {
+        // A named default index takes the credentials uv scopes to its name.
+        Some(IndexEntry {
+            name: Some(name),
+            url,
+        }) => PyPiRegistry::from_named_url(&url, Some(&name)),
+        unnamed => {
+            let index_url = unnamed.map_or_else(
+                || "https://pypi.org".to_string(),
+                |index| PyPiRegistry::normalize_index_url(&index.url),
+            );
+            let credentials = PyPiRegistry::detect_credentials(&index_url);
+            if announce && credentials.is_some() {
+                eprintln!("{}", "Using authenticated PyPI access".cyan());
+            }
+            PyPiRegistry::with_index_url_and_credentials(index_url, credentials)
+        }
+    };
 
     let extras = PyPiRegistry::detect_extra_indexes();
     if announce && !extras.is_empty() {

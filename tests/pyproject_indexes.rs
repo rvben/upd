@@ -505,6 +505,51 @@ dependencies = ["internal==1.0.0"]
     }
 }
 
+/// uv reads `UV_DEFAULT_INDEX` with the same `[name=]url` grammar as
+/// `UV_INDEX`, and the name selects that index's credentials.
+#[tokio::test]
+async fn a_named_uv_default_index_is_consulted_with_its_named_credentials() {
+    use wiremock::matchers::header;
+    let private = MockServer::start().await;
+    serve(&private, "internal", &["1.0.0", "1.1.0"]).await;
+    Mock::given(method("GET"))
+        .and(path("/pypi/internal/json"))
+        .and(header("Authorization", "Basic dXNlcjpzZWNyZXQ="))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(pypi_releases(&["1.0.0", "1.2.0"])),
+        )
+        .with_priority(1)
+        .mount(&private)
+        .await;
+    let dir = TempDir::new().unwrap();
+    write_pyproject(
+        &dir,
+        r#"[project]
+name = "example"
+version = "0.1.0"
+dependencies = ["internal==1.0.0"]
+"#,
+    );
+    let default_index = format!("internal-proxy={}/simple", private.uri());
+    let output = run_with_vars(
+        &dir,
+        "",
+        &["--no-cache", "--format", "json"],
+        &[
+            ("UV_DEFAULT_INDEX", &default_index),
+            ("UV_INDEX_INTERNAL_PROXY_USERNAME", "user"),
+            ("UV_INDEX_INTERNAL_PROXY_PASSWORD", "secret"),
+        ],
+    );
+    let report = json_of(&output);
+    assert_eq!(report["summary"]["errors"], 0, "{report}");
+    assert_eq!(
+        planned_updates(&report),
+        vec![("internal".to_string(), "1.2.0".to_string())],
+        "{report}"
+    );
+}
+
 #[tokio::test]
 async fn an_unauthorized_declared_index_cannot_look_current_via_a_public_fallback() {
     let private = MockServer::start().await;

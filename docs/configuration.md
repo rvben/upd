@@ -503,11 +503,11 @@ Set `UPD_CACHE_DIR` to relocate it.
 
 | Variable | Description |
 |----------|-------------|
-| `UV_DEFAULT_INDEX` | Custom PyPI index URL (uv's current name; read before `UV_INDEX_URL`) |
+| `UV_DEFAULT_INDEX` | Custom PyPI index URL, optionally `name=url` (uv's current name; read before `UV_INDEX_URL`) |
 | `UV_INDEX_URL` | Custom PyPI index URL |
 | `UV_INDEX` | Extra PyPI indexes, space-separated, each optionally `name=url` |
 | `UV_EXTRA_INDEX_URL` | Extra PyPI indexes, space-separated |
-| `UV_INDEX_<NAME>_USERNAME` / `UV_INDEX_<NAME>_PASSWORD` | Credentials for the `UV_INDEX` entry or `[[tool.uv.index]]` named `<name>` |
+| `UV_INDEX_<NAME>_USERNAME` / `UV_INDEX_<NAME>_PASSWORD` | Credentials for the `UV_DEFAULT_INDEX` or `UV_INDEX` entry, or the `[[tool.uv.index]]`, named `<name>` |
 | `PIP_INDEX_URL` | Custom PyPI index URL (fallback) |
 | `PIP_CONFIG_FILE` | Path to pip configuration file |
 | `UV_INDEX_USERNAME` | PyPI username (with UV_DEFAULT_INDEX or UV_INDEX_URL) |
