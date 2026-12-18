@@ -1049,7 +1049,7 @@ pub fn build_align_package(alignment: &PackageAlignment) -> AlignPackage {
 }
 
 fn occurrence_to_json(o: &PackageOccurrence, alignment: &PackageAlignment) -> AlignOccurrence {
-    let misaligned = !o.has_upper_bound && !alignment.is_at_highest(o);
+    let misaligned = alignment.is_misaligned(o);
     AlignOccurrence {
         path: display_path(&o.file_path),
         file_type: o.file_type.as_str(),
@@ -2012,6 +2012,39 @@ mod tests {
             json["occurrences"][2]["is_misaligned"], false,
             "upper-bound constrained occurrence is not misaligned"
         );
+    }
+
+    #[test]
+    fn an_occurrence_align_cannot_rewrite_is_not_reported_misaligned() {
+        let occurrence = |path: &str, version: &str, is_bumpable: bool| PackageOccurrence {
+            file_path: PathBuf::from(path),
+            file_type: FileType::PackageJson,
+            version: version.into(),
+            line_number: Some(2),
+            has_upper_bound: false,
+            original_name: "lodash".into(),
+            is_bumpable,
+            ..Default::default()
+        };
+        // "4.17" in the manifest, read at its floor for audit; align never
+        // edits it, so neither the report nor its count may call it
+        // misaligned.
+        let alignment = PackageAlignment {
+            package_name: "lodash".into(),
+            highest_version: "4.17.21".into(),
+            lang: Lang::Node,
+            full_precision: false,
+            occurrences: vec![
+                occurrence("range/package.json", "4.17.0", false),
+                occurrence("old/package.json", "4.17.5", true),
+                occurrence("new/package.json", "4.17.21", true),
+            ],
+        };
+        let json = serde_json::to_value(build_align_package(&alignment)).unwrap();
+        assert_eq!(json["is_misaligned"], true);
+        assert_eq!(json["occurrences"][0]["is_misaligned"], false);
+        assert_eq!(json["occurrences"][1]["is_misaligned"], true);
+        assert_eq!(json["occurrences"][2]["is_misaligned"], false);
     }
 
     #[test]

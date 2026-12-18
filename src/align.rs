@@ -109,18 +109,22 @@ impl PackageAlignment {
         }
     }
 
+    /// Whether align would rewrite `occurrence`: it is below the highest
+    /// version, carries no upper bound, and names a version align can edit.
+    pub fn is_misaligned(&self, occurrence: &PackageOccurrence) -> bool {
+        occurrence.is_bumpable && !occurrence.has_upper_bound && !self.is_at_highest(occurrence)
+    }
+
     /// Returns true if any occurrence is misaligned (not at highest version)
     pub fn has_misalignment(&self) -> bool {
-        self.occurrences
-            .iter()
-            .any(|o| o.is_bumpable && !o.has_upper_bound && !self.is_at_highest(o))
+        self.occurrences.iter().any(|o| self.is_misaligned(o))
     }
 
     /// Returns only the misaligned occurrences (excluding those at highest version, with constraints, or not bumpable)
     pub fn misaligned_occurrences(&self) -> Vec<&PackageOccurrence> {
         self.occurrences
             .iter()
-            .filter(|o| o.is_bumpable && !o.has_upper_bound && !self.is_at_highest(o))
+            .filter(|o| self.is_misaligned(o))
             .collect()
     }
 }

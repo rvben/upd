@@ -6175,6 +6175,14 @@ fn print_alignment(alignment: &PackageAlignment, _dry_run: bool) {
                 occurrence.version.green(),
                 "(already aligned)".dimmed()
             );
+        } else if !occurrence.is_bumpable {
+            println!(
+                "    {} {} {} {}",
+                "├──".dimmed(),
+                location.blue(),
+                occurrence.version.dimmed(),
+                "(not a version align rewrites, skipped)".yellow()
+            );
         } else {
             println!(
                 "    {} {} {} → {}",
