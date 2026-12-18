@@ -56,10 +56,16 @@ output are never included in diagnostics or written to disk.
 ## PyPI / private Python index
 
 ```bash
-# Option 1: Environment variables
-export UV_INDEX_URL=https://my-private-pypi.com/simple
+# Option 1: Environment variables (UV_INDEX_URL is also read)
+export UV_DEFAULT_INDEX=https://my-private-pypi.com/simple
 export UV_INDEX_USERNAME=myuser
 export UV_INDEX_PASSWORD=mypassword
+
+# Extra indexes, consulted after the default index for packages it does not
+# carry. A named entry uses the credentials uv scopes to that name.
+export UV_INDEX="internal=https://internal.example/simple"
+export UV_INDEX_INTERNAL_USERNAME=myuser
+export UV_INDEX_INTERNAL_PASSWORD=mypassword
 
 # Option 2: PIP-style environment variables
 export PIP_INDEX_URL=https://my-private-pypi.com/simple

@@ -448,6 +448,63 @@ internal = {{ index = "internal-proxy" }}
     assert!(!String::from_utf8_lossy(&output.stdout).contains("secret"));
 }
 
+/// uv's current environment names for its indexes. `UV_INDEX` entries are
+/// consulted after the default index, and a named entry is authenticated with
+/// the `UV_INDEX_<NAME>_*` credentials uv scopes to it. A project configured
+/// only through these variables was checked against pypi.org instead.
+#[tokio::test]
+async fn uv_index_environment_entries_are_consulted_with_their_named_credentials() {
+    use wiremock::matchers::header;
+    let private = MockServer::start().await;
+    let public = MockServer::start().await;
+    serve(&private, "internal", &["1.0.0", "1.1.0"]).await;
+    Mock::given(method("GET"))
+        .and(path("/pypi/internal/json"))
+        .and(header("Authorization", "Basic dXNlcjpzZWNyZXQ="))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(pypi_releases(&["1.0.0", "1.2.0"])),
+        )
+        .with_priority(1)
+        .mount(&private)
+        .await;
+    missing(&public, "internal").await;
+    let dir = TempDir::new().unwrap();
+    write_pyproject(
+        &dir,
+        r#"[project]
+name = "example"
+version = "0.1.0"
+dependencies = ["internal==1.0.0"]
+"#,
+    );
+    let private_index = format!("internal-proxy={}/simple", private.uri());
+    let output = run_with_vars(
+        &dir,
+        "",
+        &["--no-cache", "--format", "json"],
+        &[
+            ("UV_DEFAULT_INDEX", &public.uri()),
+            ("UV_INDEX", &private_index),
+            ("UV_INDEX_INTERNAL_PROXY_USERNAME", "user"),
+            ("UV_INDEX_INTERNAL_PROXY_PASSWORD", "secret"),
+        ],
+    );
+    let report = json_of(&output);
+    assert_eq!(report["summary"]["errors"], 0, "{report}");
+    assert_eq!(
+        planned_updates(&report),
+        vec![("internal".to_string(), "1.2.0".to_string())],
+        "{report}"
+    );
+    assert!(
+        !public.received_requests().await.unwrap().is_empty(),
+        "UV_DEFAULT_INDEX was not consulted"
+    );
+    for request in public.received_requests().await.unwrap() {
+        assert!(!request.headers.contains_key("authorization"));
+    }
+}
+
 #[tokio::test]
 async fn an_unauthorized_declared_index_cannot_look_current_via_a_public_fallback() {
     let private = MockServer::start().await;

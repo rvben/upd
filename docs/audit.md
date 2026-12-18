@@ -42,7 +42,8 @@ above the first fixed version may still sit inside a later affected range.
 Before `--fix-audit` writes a fix for a PyPI, npm or crates.io package, it
 asks the registry the package resolves from which releases exist: the index
 or registry its lockfile records, when that is one upd is configured with
-(`UV_INDEX_URL` and `UV_EXTRA_INDEX_URL` or their pip equivalents, the npm
+(`UV_DEFAULT_INDEX` or `UV_INDEX_URL`, `UV_INDEX` or `UV_EXTRA_INDEX_URL`,
+or their pip equivalents, the npm
 registry or the one `.npmrc` names for the package's scope, and crates.io or
 the index `CARGO_REGISTRIES_CRATES_IO_INDEX` or Cargo's `registry.default`
 names).

@@ -5114,7 +5114,7 @@ pub(crate) fn build_audit_packages(
 }
 
 /// The PyPI registry the configured index and any extra indexes
-/// (UV_EXTRA_INDEX_URL, PIP_EXTRA_INDEX_URL) answer for, with the
+/// (UV_INDEX, UV_EXTRA_INDEX_URL, PIP_EXTRA_INDEX_URL) answer for, with the
 /// credentials configured for the index. `announce` says whether
 /// authenticated access and extra indexes are worth a verbose line.
 fn pypi_registry(announce: bool) -> MultiPyPiRegistry {
@@ -5126,15 +5126,15 @@ fn pypi_registry(announce: bool) -> MultiPyPiRegistry {
     }
     let primary = PyPiRegistry::with_index_url_and_credentials(index_url, credentials);
 
-    let extra_urls = PyPiRegistry::detect_extra_index_urls();
-    if announce && !extra_urls.is_empty() {
+    let extras = PyPiRegistry::detect_extra_indexes();
+    if announce && !extras.is_empty() {
         eprintln!(
             "{}",
-            format!("Using {} extra PyPI index(es)", extra_urls.len()).cyan()
+            format!("Using {} extra PyPI index(es)", extras.len()).cyan()
         );
     }
 
-    MultiPyPiRegistry::from_primary_and_extras(primary, extra_urls)
+    MultiPyPiRegistry::from_primary_and_extra_indexes(primary, extras)
 }
 
 /// The npm registry configured for this directory, with its credentials.
