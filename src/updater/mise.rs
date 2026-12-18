@@ -5,7 +5,6 @@ use super::{
 use crate::align::compare_versions;
 use crate::registry::Registry;
 use crate::updater::{AnnotationSource, Lang, RegistrySet};
-use crate::version::match_version_precision;
 use anyhow::Result;
 use futures::future::join_all;
 use regex::Regex;
@@ -394,20 +393,21 @@ impl MiseUpdater {
         resolvable(self.scan(content, file_type))
     }
 
-    /// Compute the updated version string, preserving precision
+    /// The version to write for a registry tag, in the precision and `v` form
+    /// of the declaration it replaces: the one rule `upd align` writes by.
     fn compute_updated_version(
+        file_type: FileType,
         tool: &str,
         current: &str,
         latest_tag: &str,
         full_precision: bool,
     ) -> String {
-        let stripped = strip_tool_version_prefix(tool, latest_tag);
-
-        if full_precision {
-            stripped.to_string()
-        } else {
-            match_version_precision(current, stripped)
-        }
+        crate::version::written_version(
+            file_type,
+            current,
+            strip_tool_version_prefix(tool, latest_tag),
+            full_precision,
+        )
     }
 }
 
@@ -598,6 +598,7 @@ impl Updater for MiseUpdater {
                         };
 
                         let new_version = Self::compute_updated_version(
+                            file_type,
                             tool_name,
                             current_version,
                             &latest_tag,
@@ -1174,7 +1175,13 @@ python 3.12.2
     #[test]
     fn test_compute_updated_version_strips_v_prefix() {
         assert_eq!(
-            MiseUpdater::compute_updated_version("node", "20.11.0", "v22.5.0", false),
+            MiseUpdater::compute_updated_version(
+                FileType::MiseToml,
+                "node",
+                "20.11.0",
+                "v22.5.0",
+                false
+            ),
             "22.5.0"
         );
     }
@@ -1182,11 +1189,23 @@ python 3.12.2
     #[test]
     fn test_compute_updated_version_strips_go_prefix() {
         assert_eq!(
-            MiseUpdater::compute_updated_version("go", "1.22.1", "go1.23.0", false),
+            MiseUpdater::compute_updated_version(
+                FileType::MiseToml,
+                "go",
+                "1.22.1",
+                "go1.23.0",
+                false
+            ),
             "1.23.0"
         );
         assert_eq!(
-            MiseUpdater::compute_updated_version("golang", "1.22", "go1.23.0", false),
+            MiseUpdater::compute_updated_version(
+                FileType::MiseToml,
+                "golang",
+                "1.22",
+                "go1.23.0",
+                false
+            ),
             "1.23"
         );
     }
@@ -1194,11 +1213,23 @@ python 3.12.2
     #[test]
     fn test_compute_updated_version_preserves_precision() {
         assert_eq!(
-            MiseUpdater::compute_updated_version("python", "3.12", "v3.13.2", false),
+            MiseUpdater::compute_updated_version(
+                FileType::MiseToml,
+                "python",
+                "3.12",
+                "v3.13.2",
+                false
+            ),
             "3.13"
         );
         assert_eq!(
-            MiseUpdater::compute_updated_version("python", "3.12.2", "v3.13.2", false),
+            MiseUpdater::compute_updated_version(
+                FileType::MiseToml,
+                "python",
+                "3.12.2",
+                "v3.13.2",
+                false
+            ),
             "3.13.2"
         );
     }
@@ -1206,7 +1237,13 @@ python 3.12.2
     #[test]
     fn test_compute_updated_version_full_precision() {
         assert_eq!(
-            MiseUpdater::compute_updated_version("python", "3.12", "v3.13.2", true),
+            MiseUpdater::compute_updated_version(
+                FileType::MiseToml,
+                "python",
+                "3.12",
+                "v3.13.2",
+                true
+            ),
             "3.13.2"
         );
     }
@@ -1272,6 +1309,36 @@ uv = "latest"
         assert!(content.contains("node 22.5.0"));
         assert!(content.contains("python 3.13.2"));
         assert!(content.contains("golang 1.23.0"));
+    }
+
+    #[tokio::test]
+    async fn a_v_prefixed_declaration_keeps_its_prefix() {
+        let temp = tempdir().unwrap();
+        let file_path = temp.path().join(".mise.toml");
+        fs::write(
+            &file_path,
+            "[tools]\nnode = \"v20.11\"\npython = \"3.12\"\n",
+        )
+        .unwrap();
+
+        let registry = MockRegistry::new("github-releases")
+            .with_version("nodejs/node", "v22.5.0")
+            .with_version("python/cpython", "v3.13.2");
+
+        let updater = updater_with(vec![(AnnotationSource::GitHubReleases, registry)]);
+        let result = updater
+            .update(
+                &file_path,
+                &unused_registry(),
+                UpdateOptions::new(false, false),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(result.updated.len(), 2, "{result:?}");
+        let content = fs::read_to_string(&file_path).unwrap();
+        assert!(content.contains(r#"node = "v22.5""#), "{content}");
+        assert!(content.contains(r#"python = "3.13""#), "{content}");
     }
 
     #[tokio::test]

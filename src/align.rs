@@ -1111,6 +1111,76 @@ click = "^8.1.0"
         }
     }
 
+    fn tool_occurrence(file_type: FileType, version: &str) -> PackageOccurrence {
+        PackageOccurrence {
+            file_path: PathBuf::from(match file_type {
+                FileType::ToolVersions => ".tool-versions",
+                _ => ".mise.toml",
+            }),
+            file_type,
+            version: version.to_string(),
+            line_number: Some(1),
+            has_upper_bound: false,
+            original_name: "go".to_string(),
+            is_bumpable: true,
+            ..Default::default()
+        }
+    }
+
+    /// A `v` is part of how a tool version is written, not of the release it
+    /// names, so `1.22.3` and `v1.22.3` already agree in either order.
+    #[test]
+    fn a_tool_version_with_and_without_a_v_prefix_is_aligned() {
+        for (first, second) in [
+            (FileType::ToolVersions, FileType::MiseToml),
+            (FileType::MiseToml, FileType::ToolVersions),
+        ] {
+            let mut packages = HashMap::new();
+            packages.insert(
+                ("go".to_string(), Lang::Mise),
+                vec![
+                    tool_occurrence(first, "1.22.3"),
+                    tool_occurrence(second, "v1.22.3"),
+                ],
+            );
+
+            let result = find_alignments(packages, false);
+
+            assert_eq!(
+                result.misaligned_count, 0,
+                "{first:?}/{second:?}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_v_prefixed_tool_version_is_raised_with_its_prefix() {
+        let mut packages = HashMap::new();
+        packages.insert(
+            ("node".to_string(), Lang::Mise),
+            vec![
+                tool_occurrence(FileType::MiseToml, "v22.5"),
+                tool_occurrence(FileType::MiseToml, "v22.6.0"),
+            ],
+        );
+
+        let result = find_alignments(packages, false);
+
+        assert_eq!(result.misaligned_count, 1, "{result:?}");
+        let alignment = &result.packages[0];
+        let misaligned = alignment.misaligned_occurrences();
+        assert_eq!(misaligned[0].version, "v22.5");
+        assert_eq!(
+            crate::version::written_version(
+                misaligned[0].file_type,
+                &misaligned[0].version,
+                &alignment.highest_version,
+                false,
+            ),
+            "v22.6"
+        );
+    }
+
     #[test]
     fn find_alignments_skips_annotated_groups() {
         let mut packages: HashMap<(String, Lang), Vec<PackageOccurrence>> = HashMap::new();

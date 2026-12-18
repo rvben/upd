@@ -58,11 +58,16 @@ pub fn written_version(
         (FileType::GithubActions | FileType::PreCommitConfig, _) => {
             match_precision_with_prefix(original, new_version, full_precision)
         }
-        (FileType::Annotated, true) => crate::annotation::reapply_v_prefix(original, new_version),
-        (FileType::Annotated, false) => crate::annotation::reapply_v_prefix(
-            original,
-            &match_version_precision(original, new_version),
-        ),
+        // A `v` is how the declaration is written, not part of the release.
+        (FileType::Annotated | FileType::MiseToml | FileType::ToolVersions, true) => {
+            crate::annotation::reapply_v_prefix(original, new_version)
+        }
+        (FileType::Annotated | FileType::MiseToml | FileType::ToolVersions, false) => {
+            crate::annotation::reapply_v_prefix(
+                original,
+                &match_version_precision(original, new_version),
+            )
+        }
         (_, true) => new_version.to_string(),
         (_, false) => match_version_precision(original, new_version),
     }
@@ -184,6 +189,29 @@ fn dotted_number_len(text: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// mise and asdf accept a tool version written with or without a `v`, so a
+    /// declaration keeps the form it was written in whichever form the target
+    /// carries.
+    #[test]
+    fn a_tool_version_keeps_the_v_prefix_it_was_written_with() {
+        for file_type in [FileType::MiseToml, FileType::ToolVersions] {
+            for (original, target, full_precision, written) in [
+                ("v22.5", "22.6.0", false, "v22.6"),
+                ("v22.5", "v22.6.0", false, "v22.6"),
+                ("v22.5", "22.6.0", true, "v22.6.0"),
+                ("1.22.3", "v1.22.3", false, "1.22.3"),
+                ("1.22", "v1.23.1", true, "1.23.1"),
+                ("1.22", "1.23.1", false, "1.23"),
+            ] {
+                assert_eq!(
+                    written_version(file_type, original, target, full_precision),
+                    written,
+                    "{file_type:?} {original} -> {target} (full precision: {full_precision})"
+                );
+            }
+        }
+    }
 
     #[test]
     fn an_image_tag_keeps_its_variant_at_any_precision() {
