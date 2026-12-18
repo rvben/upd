@@ -331,9 +331,9 @@ digest together:
 
 ```yaml
 with:
-  upd-version: v0.18.14
+  upd-version: v0.19.0
   upd-target: x86_64-unknown-linux-gnu
-  upd-sha256: 110a6909743b1ac207180843246a0fdd7275b72b294eb791efe735b8f4c74b82
+  upd-sha256: fe46f6b072276a3879c24036a8e393fe4998d261a6e3fcef70ee8f32ebff293f
 ```
 
 GitHub-hosted runner images are maintained over time rather than immutable. Use
