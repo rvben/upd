@@ -8,6 +8,7 @@
 
 mod api;
 mod git;
+mod go_mod;
 mod onboard;
 pub mod org;
 mod patch;

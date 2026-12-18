@@ -31,7 +31,7 @@ use super::api::{Client, JobClient};
 use super::git::{self, Git};
 use super::org::{self, Consented, OrgSettings, Project, State};
 use super::patch;
-use super::present::{Base, LeftOut, Security};
+use super::present::{Base, GoRaise, LeftOut, Security};
 use super::run::{self, Build, Lane, Log, Outcome, Proposal, Reports, Session, Settings};
 use crate::lockfile::{self, LockfileType, ToolProbe};
 
@@ -120,6 +120,10 @@ struct LockResult {
     reports: Reports,
     /// Each tool's `--version` output, when it printed one.
     tools: BTreeMap<String, Option<String>>,
+    /// Ecosystems the lock job left out because their lock tool is not on
+    /// its PATH; `publish` admits only ecosystems and tools the plan names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    left_out: Vec<LeftOut>,
 }
 
 /// What one split command did for one project lane.
@@ -539,19 +543,41 @@ pub async fn lock_worker(dir: &Path, updater: PathBuf, log: &Log) -> Result<Step
     }
 
     let mut tools = BTreeMap::new();
+    let mut missing = Vec::new();
     for tool in &plan.tools {
         match lockfile::probe_tool(tool) {
-            ToolProbe::Missing => {
-                return Err(Error::Io(format!(
-                    "lock tool missing: {tool} is not on PATH, and regenerating {} needs it",
-                    plan.lockfiles.join(", ")
-                )));
-            }
+            ToolProbe::Missing => missing.push(tool.as_str()),
             ToolProbe::Present { version } => {
                 tools.insert(tool.clone(), version);
             }
         }
     }
+    let without_tool = lacking_tools(&plan.lockfiles, &missing);
+    let left_lockfiles = without_tool
+        .iter()
+        .map(|left| left.lockfiles.len())
+        .sum::<usize>();
+    if !missing.is_empty() && left_lockfiles == plan.lockfiles.len() {
+        let (verb, pronoun) = if missing.len() == 1 {
+            ("is", "it")
+        } else {
+            ("are", "them")
+        };
+        return Err(Error::Io(format!(
+            "lock tool missing: {} {verb} not on PATH, and regenerating {} needs {pronoun}",
+            missing.join(", "),
+            plan.lockfiles.join(", "),
+        )));
+    }
+    for left in &without_tool {
+        log.line(format_args!(
+            "warning: lock tool missing: {} is not on PATH; leaving out every {} update and security fix, which would leave {} stale",
+            left.missing_tool.as_deref().unwrap_or_default(),
+            left.ecosystem,
+            left.lockfiles.join(", "),
+        ));
+    }
+    report.left_out.extend(without_tool.iter().cloned());
 
     let (_work_dir, checkout) = org::empty_checkout().await?;
     let git = Git::new(&checkout, "")?;
@@ -577,6 +603,7 @@ pub async fn lock_worker(dir: &Path, updater: PathBuf, log: &Log) -> Result<Step
     run::prepare_artifact_dir(&git, &checkout).await?;
     let policy_dir = tempfile::tempdir().map_err(|e| Error::Io(e.to_string()))?;
     let mut worker = worker_settings(&work, plan, checkout.clone(), updater);
+    leave_out(&mut worker, &without_tool);
     if let Some(content) = &plan.config_content {
         let path = policy_dir.path().join("policy.toml");
         write_file(&path, content.as_bytes())?;
@@ -604,6 +631,7 @@ pub async fn lock_worker(dir: &Path, updater: PathBuf, log: &Log) -> Result<Step
         patch_sha256: sha256(&patch),
         reports: applied.reports,
         tools: tools.clone(),
+        left_out: without_tool,
     };
     fs::create_dir(&result_dir)
         .map_err(|error| Error::Io(format!("cannot create {}: {error}", result_dir.display())))?;
@@ -683,6 +711,8 @@ pub async fn publish(
             "{RESULT_PATCH} is not the patch the lock job's result describes"
         )));
     }
+    check_left_out(&plan, &result.left_out)?;
+    report.left_out.extend(result.left_out.iter().cloned());
 
     let project = Project {
         id: project_id,
@@ -700,6 +730,7 @@ pub async fn publish(
     ordinary.langs = plan.langs.clone();
     ordinary.exclude_langs = plan.exclude_langs.clone();
     ordinary.left_out = plan.left_out.clone();
+    leave_out(&mut ordinary, &result.left_out);
     ordinary.min_age_floor = plan.min_age_floor.clone();
     ordinary.max_bump = plan.max_bump.clone();
     ordinary.lock = true;
@@ -759,8 +790,18 @@ pub async fn publish(
         base,
     ])
     .await?;
-    let tree = patch::check(git, base, &planned, &result_patch, &plan.paths).await?;
-    git.run(["read-tree", "--reset", "-u", &tree]).await?;
+    let checked = patch::check(git, base, &planned, &result_patch, &plan.paths).await?;
+    git.run(["read-tree", "--reset", "-u", &checked.tree])
+        .await?;
+    let go_raised: Vec<GoRaise> = checked
+        .go_raised
+        .into_iter()
+        .map(|(path, raised)| GoRaise {
+            path,
+            from: raised.from,
+            to: raised.to,
+        })
+        .collect();
 
     let security = run::assess(&session.settings, &result.reports, log)?;
     let base = if latest == base {
@@ -776,6 +817,15 @@ pub async fn publish(
         base,
     )
     .await?;
+    presentation.set_go_raised(&go_raised);
+    for raise in &go_raised {
+        log.line(format_args!(
+            "note: regenerating {} raised its go line from {} to {}",
+            raise.path,
+            raise.from.as_deref().unwrap_or("none"),
+            raise.to
+        ));
+    }
     if changed {
         presentation.validation.proposal_integrity_passed = true;
         run::write_artifact(
@@ -1045,8 +1095,79 @@ fn unsupported_lockfiles(lockfiles: &BTreeMap<String, LockfileType>) -> Vec<Left
         .map(|(ecosystem, lockfiles)| LeftOut {
             ecosystem: ecosystem.to_string(),
             lockfiles,
+            missing_tool: None,
         })
         .collect()
+}
+
+/// The ecosystems among `lockfiles` whose lock tool is one of `missing`,
+/// each with its lockfiles and the tool.
+fn lacking_tools(lockfiles: &[String], missing: &[&str]) -> Vec<LeftOut> {
+    let mut by_ecosystem: BTreeMap<(&str, &str), Vec<String>> = BTreeMap::new();
+    for path in lockfiles {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let Some(kind) = LockfileType::from_filename(name) else {
+            continue;
+        };
+        let tool = kind.command_for(&[], None).0;
+        if missing.contains(&tool) {
+            by_ecosystem
+                .entry((kind.lang().cli_name(), tool))
+                .or_default()
+                .push(path.clone());
+        }
+    }
+    by_ecosystem
+        .into_iter()
+        .map(|((ecosystem, tool), lockfiles)| LeftOut {
+            ecosystem: ecosystem.to_string(),
+            lockfiles,
+            missing_tool: Some(tool.to_string()),
+        })
+        .collect()
+}
+
+/// Refuses a lock job's `left_out` that names anything but an ecosystem of
+/// the plan's lockfiles whose tool the plan needs: the lock job runs
+/// repository code, and its claim reaches the merge request.
+fn check_left_out(plan: &Plan, left_out: &[LeftOut]) -> Result<(), Error> {
+    let mut seen = BTreeSet::new();
+    for left in left_out {
+        if !seen.insert(left.ecosystem.as_str()) {
+            return Err(Error::Refused(format!(
+                "The lock job left out {} twice; nothing was published",
+                left.ecosystem
+            )));
+        }
+        let expected = left
+            .missing_tool
+            .as_deref()
+            .filter(|tool| plan.tools.iter().any(|planned| planned == tool))
+            .map(|tool| lacking_tools(&plan.lockfiles, &[tool]));
+        if !expected.is_some_and(|expected| expected.contains(left)) {
+            return Err(Error::Refused(format!(
+                "The lock job left out {}, which the plan gives it no reason to; nothing was published",
+                left.ecosystem
+            )));
+        }
+    }
+    // A lock job that lacks the tools for every lockfile fails instead.
+    let left: BTreeSet<&str> = left_out
+        .iter()
+        .flat_map(|left| left.lockfiles.iter().map(String::as_str))
+        .collect();
+    if !plan.lockfiles.is_empty()
+        && plan
+            .lockfiles
+            .iter()
+            .all(|path| left.contains(path.as_str()))
+    {
+        return Err(Error::Refused(
+            "The lock job left out every lockfile, where it must fail instead; nothing was published"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Excludes `left_out` from what `settings` update and secure. The whole
@@ -1054,12 +1175,19 @@ fn unsupported_lockfiles(lockfiles: &BTreeMap<String, LockfileType>) -> Vec<Left
 /// lockfiles stale.
 fn leave_out(settings: &mut Settings, left_out: &[LeftOut]) {
     for left in left_out {
+        if settings
+            .exclude_langs
+            .split(',')
+            .any(|excluded| excluded.trim() == left.ecosystem)
+        {
+            continue;
+        }
         if !settings.exclude_langs.is_empty() {
             settings.exclude_langs.push(',');
         }
         settings.exclude_langs.push_str(&left.ecosystem);
     }
-    settings.left_out = left_out.to_vec();
+    settings.left_out.extend(left_out.iter().cloned());
 }
 
 /// The lock job's settings: the plan's, with no token and nothing that
@@ -1087,6 +1215,7 @@ fn worker_settings(work: &Work, plan: &Plan, checkout: PathBuf, updater: PathBuf
         max_bump: plan.max_bump.clone(),
         lock: true,
         no_build: !plan.lock_build,
+        local_go: true,
         auto_merge: plan.auto_merge,
         ignore_approvals: plan.ignore_approvals,
         security_remediation: plan.security_remediation,

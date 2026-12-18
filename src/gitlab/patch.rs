@@ -11,6 +11,11 @@
 //! other files, and a planned manifest the lock job edited differently. A
 //! planned edit the lock job left out stays at the base content, as a relock
 //! that rolled the change back.
+//!
+//! A planned `go.mod` is the one manifest a relock may rewrite: `go mod
+//! tidy` changes requirements and can raise its `go` line, so it is compared
+//! directive by directive ([`go_mod`]) and a raised `go` line is reported
+//! for the merge request to name.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -18,6 +23,7 @@ use std::path::Path;
 
 use super::Error;
 use super::git::Git;
+use super::go_mod::{self, GoRaised};
 use super::sources;
 use crate::lockfile::LockfileType;
 
@@ -34,16 +40,25 @@ struct Entry {
     status: String,
 }
 
+/// What a lock job's patch admits.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Checked {
+    /// The tree the result records.
+    pub tree: String,
+    /// Each planned `go.mod` whose `go` line the relock raised, by path.
+    pub go_raised: Vec<(String, GoRaised)>,
+}
+
 /// Checks the lock job's `result` patch against `base`, the commit both
-/// patches start from, and `planned`, the planned edits. Returns the tree
-/// the result records, or refuses with every problem found.
+/// patches start from, and `planned`, the planned edits. Returns what the
+/// result records, or refuses with every problem found.
 pub(super) async fn check(
     git: &Git,
     base: &str,
     planned: &[u8],
     result: &[u8],
     paths: &[String],
-) -> Result<String, Error> {
+) -> Result<Checked, Error> {
     if !is_object_id(base) {
         return Err(Error::Refused(format!(
             "The commit a lock job starts from must be a full object id, not '{base}'"
@@ -71,16 +86,22 @@ pub(super) async fn check(
         })?;
 
     let planned = entries(git, base, &planned_tree).await?;
+    let mut go_raised = Vec::new();
     for (path, entry) in entries(git, base, &result_tree).await? {
         if planned.get(&path) == Some(&entry) {
             continue;
         }
-        if let Err(problem) = check_entry(git, &path, &entry, planned.get(&path), paths).await? {
-            problems.push(format!("{path}: {problem}"));
+        match check_entry(git, &path, &entry, planned.get(&path), paths).await? {
+            Ok(Some(raised)) => go_raised.push((path, raised)),
+            Ok(None) => {}
+            Err(problem) => problems.push(format!("{path}: {problem}")),
         }
     }
     if problems.is_empty() {
-        return Ok(result_tree);
+        return Ok(Checked {
+            tree: result_tree,
+            go_raised,
+        });
     }
     Err(Error::Refused(format!(
         "The lock job changed what lock mode does not publish; nothing was published:\n- {}",
@@ -89,14 +110,15 @@ pub(super) async fn check(
 }
 
 /// Why `entry`, which is not a planned edit, cannot be published; `Ok(Ok)`
-/// when it is a lockfile modified within the rules.
+/// when it is a lockfile modified within the rules or a planned `go.mod` a
+/// relock rewrote within them, with the `go` line that rewrite raised.
 async fn check_entry(
     git: &Git,
     path: &str,
     entry: &Entry,
     planned: Option<&Entry>,
     paths: &[String],
-) -> Result<Result<(), String>, Error> {
+) -> Result<Result<Option<GoRaised>, String>, Error> {
     let change = match entry.status.as_str() {
         "M" if entry.old_mode != entry.new_mode => Some("changes the file mode"),
         "M" => None,
@@ -115,6 +137,16 @@ async fn check_entry(
         )));
     }
     let name = path.rsplit('/').next().unwrap_or(path);
+    if let (Some(planned), "go.mod") = (planned, name) {
+        let (Some(base), Some(planned), Some(result)) = (
+            text(git, &entry.old_blob).await?,
+            text(git, &planned.new_blob).await?,
+            text(git, &entry.new_blob).await?,
+        ) else {
+            return Ok(Err("is not UTF-8 text".to_string()));
+        };
+        return Ok(go_mod::check(&base, &planned, &result));
+    }
     let Some(kind) = LockfileType::from_filename(name) else {
         return Ok(Err(match planned {
             Some(planned) => format!(
@@ -133,7 +165,7 @@ async fn check_entry(
     ) else {
         return Ok(Err("is not UTF-8 text".to_string()));
     };
-    Ok(sources::check(kind, &base, &result))
+    Ok(sources::check(kind, &base, &result).map(|()| None))
 }
 
 /// The most differing lines a refusal quotes, and the most characters of
@@ -347,6 +379,17 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/r/requests-2.32.3.tar.gz", hash = "sha256:aa", size = 1 }
 "#;
 
+    const GO_MOD: &str = "module example.test/app\n\ngo 1.22\n\nrequire example.test/mod v1.0.0\n";
+    const GO_MOD_PLANNED: &str =
+        "module example.test/app\n\ngo 1.22\n\nrequire example.test/mod v1.1.0\n";
+    const GO_SUM: &str = "example.test/mod v1.0.0 h1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n\
+                          example.test/mod v1.0.0/go.mod h1:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\n";
+
+    /// The `go.sum` a relock of the planned `go.mod` writes.
+    fn go_sum_relocked() -> String {
+        GO_SUM.replace("v1.0.0", "v1.1.0").replace("AAAA", "CCCC")
+    }
+
     /// The lockfile a relock of the planned edit writes.
     fn relocked() -> String {
         UV_LOCK
@@ -386,7 +429,9 @@ sdist = { url = "https://files.pythonhosted.org/packages/r/requests-2.32.3.tar.g
             for (file, content) in [
                 ("pyproject.toml", PYPROJECT),
                 ("uv.lock", UV_LOCK),
-                ("go.sum", "example.test/mod v1.0.0 h1:aa=\n"),
+                ("go.mod", GO_MOD),
+                ("go.sum", GO_SUM),
+                ("yarn.lock", "# yarn lockfile v1\n"),
                 ("README.md", "demo\n"),
                 ("sub/pyproject.toml", PYPROJECT),
                 ("sub/uv.lock", UV_LOCK),
@@ -457,12 +502,31 @@ sdist = { url = "https://files.pythonhosted.org/packages/r/requests-2.32.3.tar.g
             .0
         }
 
+        /// The planned edit raising the `go.mod` requirement.
+        async fn planned_go(&self) -> Vec<u8> {
+            self.diff(
+                &[Write("go.mod", GO_MOD_PLANNED.as_bytes())],
+                &["--no-renames"],
+            )
+            .await
+            .0
+        }
+
         async fn check(
             &self,
             planned: &[u8],
             result: &[u8],
             paths: &[&str],
         ) -> Result<String, Error> {
+            Ok(self.checked(planned, result, paths).await?.tree)
+        }
+
+        async fn checked(
+            &self,
+            planned: &[u8],
+            result: &[u8],
+            paths: &[&str],
+        ) -> Result<Checked, Error> {
             let paths: Vec<String> = paths.iter().map(ToString::to_string).collect();
             check(&self.git, &self.base, planned, result, &paths).await
         }
@@ -673,10 +737,100 @@ sdist = { url = "https://files.pythonhosted.org/packages/r/requests-2.32.3.tar.g
     async fn a_lockfile_upd_cannot_read_is_refused() {
         let fixture = Fixture::new().await;
         let message = fixture
-            .refusal(&[Write("go.sum", b"example.test/mod v1.0.1 h1:bb=\n")])
+            .refusal(&[Write("yarn.lock", b"# yarn lockfile v1\nleft-pad@1:\n")])
             .await;
         assert!(
-            message.contains("go.sum: upd cannot check where go.sum fetches from"),
+            message.contains("yarn.lock: upd cannot check where yarn.lock fetches from"),
+            "{message}"
+        );
+    }
+
+    /// `go mod tidy` rewrites the planned `go.mod` as well as `go.sum`: the
+    /// raised `go` line is accepted and reported with its path.
+    #[tokio::test]
+    async fn a_tidied_go_module_is_accepted_with_its_raised_go_line() {
+        let fixture = Fixture::new().await;
+        let planned = fixture.planned_go().await;
+        let tidied = GO_MOD_PLANNED.replace("go 1.22", "go 1.24.0");
+        let go_sum = go_sum_relocked();
+        let (result, tree) = fixture
+            .diff(
+                &[
+                    Write("go.mod", tidied.as_bytes()),
+                    Write("go.sum", go_sum.as_bytes()),
+                ],
+                &["--no-renames"],
+            )
+            .await;
+        assert_eq!(
+            fixture.checked(&planned, &result, &["."]).await.unwrap(),
+            Checked {
+                tree,
+                go_raised: vec![(
+                    "go.mod".to_string(),
+                    GoRaised {
+                        from: Some("1.22".to_string()),
+                        to: "1.24.0".to_string()
+                    }
+                )],
+            }
+        );
+
+        // Exactly the planned go.mod raises nothing.
+        let (result, _) = fixture
+            .diff(
+                &[
+                    Write("go.mod", GO_MOD_PLANNED.as_bytes()),
+                    Write("go.sum", go_sum.as_bytes()),
+                ],
+                &["--no-renames"],
+            )
+            .await;
+        let checked = fixture.checked(&planned, &result, &["."]).await.unwrap();
+        assert!(checked.go_raised.is_empty(), "{checked:?}");
+    }
+
+    #[tokio::test]
+    async fn a_go_module_tidied_outside_the_rules_is_refused() {
+        let fixture = Fixture::new().await;
+        let planned = fixture.planned_go().await;
+        let redirected = format!("{GO_MOD_PLANNED}replace example.test/mod => ../mod\n");
+        let (result, _) = fixture
+            .diff(&[Write("go.mod", redirected.as_bytes())], &["--no-renames"])
+            .await;
+        let Err(Error::Refused(message)) = fixture.check(&planned, &result, &["."]).await else {
+            panic!("an added replace was accepted");
+        };
+        assert!(
+            message.contains("go.mod: the regenerated go.mod adds a replace directive"),
+            "{message}"
+        );
+    }
+
+    /// Only a planned `go.mod` may be rewritten; any other is refused as
+    /// before, raised `go` line or not.
+    #[tokio::test]
+    async fn an_unplanned_go_module_change_is_refused() {
+        let fixture = Fixture::new().await;
+        let raised = GO_MOD.replace("go 1.22", "go 1.24.0");
+        let message = fixture.refusal(&[Write("go.mod", raised.as_bytes())]).await;
+        assert!(
+            message.contains("go.mod: is neither a planned edit nor a lockfile"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_go_sum_that_changes_a_pinned_checksum_is_refused() {
+        let fixture = Fixture::new().await;
+        let altered = GO_SUM.replace("AAAA", "ZZZZ");
+        let message = fixture
+            .refusal(&[Write("go.sum", altered.as_bytes())])
+            .await;
+        assert!(
+            message.contains(
+                "go.sum: the regenerated go.sum changes the checksum of example.test/mod v1.0.0"
+            ),
             "{message}"
         );
     }

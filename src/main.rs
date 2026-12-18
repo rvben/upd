@@ -29,8 +29,7 @@ use upd::fix::{
 };
 use upd::interactive::{PendingUpdate, prompt_all};
 use upd::lockfile::{
-    LockfileType, RegenOutcome, RestoreFailure, Snapshot, containing_dir, detect_lockfiles,
-    regenerate_lockfile,
+    LockfileType, RegenOutcome, RestoreFailure, Snapshot, containing_dir, regenerate_lockfile,
 };
 use upd::lockgate::check::{LockCooldownCheck, LockRegistries, check_refreshed_lockfiles};
 use upd::lockgate::{GateReport, RefreshGate, ReleaseAgeGate, file_identity};
@@ -959,6 +958,21 @@ fn file_has_manifest_changes(result: &UpdateResult) -> bool {
 
 type ChangedByLockfile = HashMap<(PathBuf, LockfileType), Vec<String>>;
 
+/// The lockfiles an edit to `manifest_path` refreshes, keyed by the directory
+/// that holds them: a workspace member's are its root's. A manifest whose
+/// ownership cannot be read keys nothing; planning the lock groups reports
+/// that error.
+fn refreshed_lockfile_keys(manifest_path: &Path) -> Vec<(PathBuf, LockfileType)> {
+    let Ok((owner, lockfiles)) = upd::lockfile::refreshed_lockfiles(manifest_path) else {
+        return Vec::new();
+    };
+    let dir = containing_dir(owner.as_deref().unwrap_or(manifest_path)).to_path_buf();
+    lockfiles
+        .into_iter()
+        .map(|lockfile| (dir.clone(), lockfile))
+        .collect()
+}
+
 /// Record changed package names against only the lockfiles owned by their
 /// manifest. Several ecosystems can coexist in one directory (for example a
 /// Rust/Python extension with a Dockerfile), so directory-level grouping would
@@ -968,18 +982,13 @@ fn record_lockfile_changes(
     manifest_path: &Path,
     package_names: impl IntoIterator<Item = String>,
 ) {
-    let Some(dir) = manifest_path.parent() else {
-        return;
-    };
-    let lockfiles = detect_lockfiles(manifest_path);
-    if lockfiles.is_empty() {
+    let keys = refreshed_lockfile_keys(manifest_path);
+    if keys.is_empty() {
         return;
     }
     let names: Vec<String> = package_names.into_iter().collect();
-    for lockfile in lockfiles {
-        let entry = changed_by_lockfile
-            .entry((dir.to_path_buf(), lockfile))
-            .or_default();
+    for key in keys {
+        let entry = changed_by_lockfile.entry(key).or_default();
         for name in &names {
             if !entry.contains(name) {
                 entry.push(name.clone());
@@ -992,12 +1001,9 @@ fn lockfile_changes_for(
     changed_by_lockfile: &ChangedByLockfile,
     manifest_path: &Path,
 ) -> Vec<String> {
-    let Some(dir) = manifest_path.parent() else {
-        return Vec::new();
-    };
     let mut names = Vec::new();
-    for lockfile in detect_lockfiles(manifest_path) {
-        if let Some(changed) = changed_by_lockfile.get(&(dir.to_path_buf(), lockfile)) {
+    for key in refreshed_lockfile_keys(manifest_path) {
+        if let Some(changed) = changed_by_lockfile.get(&key) {
             for name in changed {
                 if !names.contains(name) {
                     names.push(name.clone());
@@ -1065,6 +1071,11 @@ fn plan_lock_groups(files: &[(PathBuf, FileType)]) -> Result<Vec<LockGroup>> {
                 index
             });
         let group = &mut groups[index];
+        // A Cargo workspace root names no owner for itself, so a member
+        // grouped after the root supplies the manifest the refresh runs on.
+        if group.refresh_manifest.is_none() {
+            group.refresh_manifest.clone_from(&owner);
+        }
         // A uv workspace owner snapshots every declared member alongside the
         // lockfile. A Deno workspace refresh rewrites only deno.lock, which
         // the group already snapshots.

@@ -421,14 +421,21 @@ impl OsvClient {
 
         let batch_response: OsvBatchResponse = response.json().await?;
 
+        // OSV answers each query in order, one result per query. Any other
+        // count leaves no way to tell which result belongs to which package, so
+        // the whole batch is unanswered rather than partly read as clean.
+        if batch_response.results.len() != packages.len() {
+            anyhow::bail!(
+                "OSV answered {} results for {} queries",
+                batch_response.results.len(),
+                packages.len()
+            );
+        }
+
         // Overlap packages without multiplying the detail request limit. Do not
         // let a slow early package prevent later packages from starting, but
         // restore input order before returning results to the cache/report path.
-        let jobs = batch_response
-            .results
-            .into_iter()
-            .take(packages.len())
-            .enumerate();
+        let jobs = batch_response.results.into_iter().enumerate();
         let mut results: Vec<_> = stream::iter(jobs)
             .map(|(i, osv_result)| {
                 let package = packages[i].clone();
@@ -1095,6 +1102,86 @@ mod tests {
         assert!(audit.vulnerable.is_empty());
         assert_eq!(audit.safe_count, 1);
         assert!(audit.errors.is_empty());
+    }
+
+    /// Serve one batch answer with `results` entries for `asked` packages and
+    /// return what `check_packages_cached` makes of it, with the cache used.
+    async fn audit_with_batch_answer(
+        results: usize,
+        asked: usize,
+    ) -> (
+        AuditResult,
+        std::sync::Arc<std::sync::Mutex<cache::AuditCache>>,
+    ) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let answer: Vec<_> = (0..results)
+            .map(|_| serde_json::json!({ "vulns": [] }))
+            .collect();
+        Mock::given(method("POST"))
+            .and(path("/querybatch"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "results": answer })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let cache = cache::AuditCache::new_shared();
+        let client = OsvClient::with_base_url(server.uri());
+        let pkgs: Vec<_> = (0..asked)
+            .map(|i| sample_package(&format!("pkg-{i}")))
+            .collect();
+        let result = client
+            .check_packages_cached(&pkgs, Some(&cache), false)
+            .await
+            .unwrap();
+        (result, cache)
+    }
+
+    #[tokio::test]
+    async fn a_batch_answer_with_fewer_results_than_queries_checks_none_of_it() {
+        let (result, cache) = audit_with_batch_answer(1, 3).await;
+
+        assert_eq!(
+            result.safe_count, 0,
+            "no package of a mismatched batch may count as safe"
+        );
+        assert!(result.vulnerable.is_empty());
+        assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+        let err = &result.errors[0];
+        assert!(err.contains("1 results for 3 queries"), "{err}");
+        for name in ["pkg-0", "pkg-1", "pkg-2"] {
+            assert!(err.contains(name), "the error must name {name}: {err}");
+            let key = cache::AuditKey::new("PyPI", name, "1.0.0");
+            assert!(
+                cache.lock().unwrap().get(&key).is_none(),
+                "{name} must not be cached from a mismatched batch"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_answer_with_more_results_than_queries_checks_none_of_it() {
+        let (result, _cache) = audit_with_batch_answer(3, 2).await;
+
+        assert_eq!(result.safe_count, 0);
+        assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+        assert!(
+            result.errors[0].contains("3 results for 2 queries"),
+            "{}",
+            result.errors[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_batch_answer_with_one_result_per_query_is_used() {
+        let (result, _cache) = audit_with_batch_answer(3, 3).await;
+
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.safe_count, 3);
     }
 
     // ─── check_packages_cached unit tests ────────────────────────────────────

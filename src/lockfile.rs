@@ -297,13 +297,21 @@ pub fn containing_dir(path: &Path) -> &Path {
     }
 }
 
-/// The lockfiles a lock refresh after editing `manifest` rewrites. A uv or
-/// Deno workspace member's lockfile is its workspace root's, so for a member
-/// the root manifest is returned too, and nothing when the root has no
+/// The lockfiles a lock refresh after editing `manifest` rewrites. A Cargo,
+/// uv or Deno workspace member's lockfile is its workspace root's, so for a
+/// member the root manifest is returned too, and nothing when the root has no
 /// lockfile.
 pub fn refreshed_lockfiles(
     manifest: &Path,
 ) -> anyhow::Result<(Option<PathBuf>, Vec<LockfileType>)> {
+    if let Some(owner) = cargo_workspace_root(manifest)? {
+        return Ok(if containing_dir(&owner).join("Cargo.lock").exists() {
+            let lockfiles = detect_lockfiles(&owner);
+            (Some(owner), lockfiles)
+        } else {
+            (None, Vec::new())
+        });
+    }
     if let Some(owner) = deno_workspace_root(manifest)? {
         return Ok(if containing_dir(&owner).join("deno.lock").exists() {
             let lockfiles = detect_lockfiles(&owner);
@@ -324,6 +332,94 @@ pub fn refreshed_lockfiles(
         }
         None => Ok((None, detect_lockfiles(manifest))),
     }
+}
+
+/// The root `Cargo.toml` of the Cargo workspace this member manifest belongs
+/// to, or `None` when the manifest is a root itself or belongs to none.
+///
+/// Cargo keeps one `Cargo.lock` per workspace, beside the root manifest, so a
+/// member's lock refresh runs against the root. A `package.workspace` key
+/// names the root directly. Otherwise the root is the nearest ancestor whose
+/// `[workspace]` does not exclude the member (exclusion is a path prefix, as
+/// Cargo applies it), and it owns the member only when `members` selects its
+/// directory. The search stops at a repository boundary.
+pub fn cargo_workspace_root(manifest: &Path) -> anyhow::Result<Option<PathBuf>> {
+    use anyhow::Context;
+    if manifest.file_name().is_none_or(|name| name != "Cargo.toml") {
+        return Ok(None);
+    }
+    let manifest = std::fs::canonicalize(manifest).with_context(|| {
+        format!(
+            "Cannot locate {} before lockfile refresh",
+            manifest.display()
+        )
+    })?;
+    let read = |path: &Path| -> anyhow::Result<toml::Value> {
+        let text = std::fs::read_to_string(path)?;
+        toml::from_str(&text).with_context(|| {
+            format!(
+                "Cannot determine workspace ownership from {}",
+                path.display()
+            )
+        })
+    };
+    let own = read(&manifest)?;
+    if own.get("workspace").is_some() {
+        return Ok(None);
+    }
+    let directory = containing_dir(&manifest);
+    if let Some(explicit) = own
+        .get("package")
+        .and_then(|p| p.get("workspace"))
+        .and_then(|w| w.as_str())
+    {
+        let root = std::fs::canonicalize(directory.join(explicit)).with_context(|| {
+            format!(
+                "Cannot locate the workspace root '{explicit}' named by {}",
+                manifest.display()
+            )
+        })?;
+        return Ok(Some(root.join("Cargo.toml")));
+    }
+    if directory.join(".git").exists() {
+        return Ok(None);
+    }
+    for root in directory.ancestors().skip(1) {
+        let candidate = root.join("Cargo.toml");
+        if candidate.try_exists()?
+            && let Some(workspace) = read(&candidate)?.get("workspace")
+        {
+            let relative = directory.strip_prefix(root)?;
+            let entries = |key: &str| -> Vec<String> {
+                workspace
+                    .get(key)
+                    .and_then(|v| v.as_array())
+                    .map(|values| {
+                        values
+                            .iter()
+                            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let excluded = entries("exclude")
+                .iter()
+                .any(|entry| relative.starts_with(entry.strip_prefix("./").unwrap_or(entry)));
+            if !excluded {
+                let members =
+                    crate::lockscan::discover::workspace_globs(&entries("members"), "members")
+                        .map_err(anyhow::Error::msg)?;
+                let relative = relative
+                    .to_string_lossy()
+                    .replace(std::path::MAIN_SEPARATOR, "/");
+                return Ok(members.is_match(&relative).then_some(candidate));
+            }
+        }
+        if root.join(".git").exists() {
+            break;
+        }
+    }
+    Ok(None)
 }
 
 /// Find a declared uv workspace that owns this pyproject. Merely being below
@@ -662,7 +758,8 @@ pub fn tool_command(tool: &str) -> Command {
 /// different release of the tool than the one outside the project.
 fn probe_in(tool: &str, dir: Option<&Path>) -> ToolProbe {
     let mut command = tool_command(tool);
-    command.arg("--version");
+    // `go` has no `--version` flag; it prints its version for `go version`.
+    command.arg(if tool == "go" { "version" } else { "--version" });
     if let Some(dir) = dir {
         command.current_dir(dir);
     }
@@ -2995,6 +3092,105 @@ mod deno_workspace_tests {
         write(&root.join("inner/deno.json"), "{}");
         assert_eq!(
             refreshed_lockfiles(&root.join("inner/deno.json")).unwrap(),
+            (None, Vec::new())
+        );
+    }
+}
+
+#[cfg(test)]
+mod cargo_workspace_tests {
+    use super::*;
+
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(containing_dir(path)).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    const MEMBER: &str = "[package]\nname = \"m\"\nversion = \"0.1.0\"\n";
+
+    fn workspace(root_manifest: &str) -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        write(&root.join("Cargo.toml"), root_manifest);
+        write(&root.join("Cargo.lock"), "version = 4\n");
+        (temp, root)
+    }
+
+    #[test]
+    fn a_member_refreshes_its_workspace_roots_lockfile() {
+        let (_temp, root) = workspace("[workspace]\nmembers = [\"crates/*\", \"tools/one\"]\n");
+        for member in ["crates/a/Cargo.toml", "tools/one/Cargo.toml"] {
+            write(&root.join(member), MEMBER);
+            assert_eq!(
+                refreshed_lockfiles(&root.join(member)).unwrap(),
+                (Some(root.join("Cargo.toml")), vec![LockfileType::CargoLock]),
+                "{member}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_root_owns_its_lockfile_without_an_owner() {
+        let (_temp, root) = workspace("[workspace]\nmembers = [\"crates/*\"]\n");
+        assert_eq!(
+            refreshed_lockfiles(&root.join("Cargo.toml")).unwrap(),
+            (None, vec![LockfileType::CargoLock])
+        );
+    }
+
+    #[test]
+    fn excluded_and_undeclared_crates_keep_their_own_lockfile() {
+        let (_temp, root) =
+            workspace("[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/skip\"]\n");
+        for crate_dir in ["crates/skip", "other"] {
+            write(&root.join(crate_dir).join("Cargo.toml"), MEMBER);
+            write(&root.join(crate_dir).join("Cargo.lock"), "version = 4\n");
+            assert_eq!(
+                refreshed_lockfiles(&root.join(crate_dir).join("Cargo.toml")).unwrap(),
+                (None, vec![LockfileType::CargoLock]),
+                "{crate_dir}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_nested_workspace_owns_its_members() {
+        let (_temp, root) = workspace("[workspace]\nmembers = [\"crates/*\"]\n");
+        write(
+            &root.join("fuzz/Cargo.toml"),
+            "[package]\nname = \"f\"\nversion = \"0.0.0\"\n\n[workspace]\nmembers = [\"inner\"]\n",
+        );
+        write(&root.join("fuzz/Cargo.lock"), "version = 4\n");
+        write(&root.join("fuzz/inner/Cargo.toml"), MEMBER);
+        assert_eq!(
+            refreshed_lockfiles(&root.join("fuzz/inner/Cargo.toml")).unwrap(),
+            (
+                Some(root.join("fuzz/Cargo.toml")),
+                vec![LockfileType::CargoLock]
+            )
+        );
+    }
+
+    #[test]
+    fn package_workspace_names_the_root_explicitly() {
+        let (_temp, root) = workspace("[workspace]\nmembers = [\"far/away/m\"]\n");
+        write(
+            &root.join("far/away/m/Cargo.toml"),
+            "[package]\nname = \"m\"\nversion = \"0.1.0\"\nworkspace = \"../../..\"\n",
+        );
+        assert_eq!(
+            cargo_workspace_root(&root.join("far/away/m/Cargo.toml")).unwrap(),
+            Some(root.join("Cargo.toml"))
+        );
+    }
+
+    #[test]
+    fn a_member_of_a_root_without_a_lockfile_refreshes_nothing() {
+        let (_temp, root) = workspace("[workspace]\nmembers = [\"crates/*\"]\n");
+        std::fs::remove_file(root.join("Cargo.lock")).unwrap();
+        write(&root.join("crates/a/Cargo.toml"), MEMBER);
+        assert_eq!(
+            refreshed_lockfiles(&root.join("crates/a/Cargo.toml")).unwrap(),
             (None, Vec::new())
         );
     }
