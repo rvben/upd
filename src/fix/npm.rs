@@ -308,9 +308,9 @@ fn write_override(
         (Some((open, close)), None) => {
             // Insert a new entry right after the opening brace.
             let inner = &content[open + 1..close];
-            let indent = entry_indent(&content, open);
+            let closing_indent = line_indent(&content, open);
+            let indent = format!("{closing_indent}{}", root_member_indent(&content));
             if inner.trim().is_empty() {
-                let closing_indent = indent.strip_suffix("  ").unwrap_or("").to_string();
                 format!(
                     "{}{{\n{indent}\"{package}\": \"{desired}\"\n{closing_indent}}}{}",
                     &content[..open],
@@ -345,18 +345,18 @@ fn write_override(
     Ok(FloorWriteOutcome::Written)
 }
 
-/// Indentation for entries inside the object opening at `open`: one level
-/// deeper than the line holding the opening brace.
-fn entry_indent(content: &str, open: usize) -> String {
-    let line_start = content[..open].rfind('\n').map(|i| i + 1).unwrap_or(0);
-    let existing: String = content[line_start..]
+/// Indentation of the line holding the byte at `at`. An entry inside an
+/// object opening there sits one indentation unit deeper.
+fn line_indent(content: &str, at: usize) -> String {
+    let line_start = content[..at].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    content[line_start..]
         .chars()
         .take_while(|c| *c == ' ' || *c == '\t')
-        .collect();
-    format!("{existing}  ")
+        .collect()
 }
 
-/// Indentation of the root object's first member (default two spaces).
+/// Indentation of the root object's first member (default two spaces), which
+/// is also the file's indentation unit.
 fn root_member_indent(content: &str) -> String {
     regex::Regex::new(r#"\n([ \t]+)""#)
         .expect("static pattern")
@@ -378,6 +378,38 @@ mod tests {
     }
 
     const BARE: &str = "{\n  \"name\": \"t\",\n  \"version\": \"1.0.0\",\n  \"dependencies\": {\n    \"other\": \"^1.0.0\"\n  }\n}\n";
+
+    /// An entry inserted into an existing `overrides` object is indented with
+    /// the file's own unit, one level below the object. A fixed two-space step
+    /// wrote `\t  "pkg"` into a tab-indented file and six spaces into a
+    /// four-space one.
+    #[test]
+    fn an_inserted_override_uses_the_files_indentation() {
+        for unit in ["\t", "    ", "  "] {
+            for existing in ["", "\"other\": \">=1.0.0\""] {
+                let body = if existing.is_empty() {
+                    "{}".to_string()
+                } else {
+                    format!("{{\n{unit}{unit}{existing}\n{unit}}}")
+                };
+                let original =
+                    format!("{{\n{unit}\"name\": \"t\",\n{unit}\"overrides\": {body}\n}}\n");
+                let (_d, path) = write_pj(&original);
+                write_npm_override_floor(&path, "lockonly", "2.5.0", NpmOverrideForm::Range, false)
+                    .unwrap();
+                let written = std::fs::read_to_string(&path).unwrap();
+                let entries = if existing.is_empty() {
+                    format!("{unit}{unit}\"lockonly\": \">=2.5.0\"\n")
+                } else {
+                    format!("{unit}{unit}\"lockonly\": \">=2.5.0\",\n{unit}{unit}{existing}\n")
+                };
+                let expected = format!(
+                    "{{\n{unit}\"name\": \"t\",\n{unit}\"overrides\": {{\n{entries}{unit}}}\n}}\n"
+                );
+                assert_eq!(written, expected, "unit {unit:?}, existing {existing:?}");
+            }
+        }
+    }
 
     #[test]
     fn existing_scoped_override_retains_its_range_operator() {
