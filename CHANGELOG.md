@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0](https://github.com/rvben/upd/compare/v0.18.14...v0.19.0) - 2026-12-18
+
+### Added
+
+- **npm**: follow a configured dist-tag per package ([d1c0c5b](https://github.com/rvben/upd/commit/d1c0c5b7867f70e6cd5cf3ca58321a597e94538b))
+- **gitlab**: regenerate go.sum in organization lock mode ([f0633d8](https://github.com/rvben/upd/commit/f0633d86775297be777359dcf0e7030b6e0337ea))
+
+### Fixed
+
+- **pypi**: read a named UV_DEFAULT_INDEX entry as uv does ([b8e0820](https://github.com/rvben/upd/commit/b8e0820f7ab5da66999cfccd641852a21a7b0fc4))
+- **align**: stop counting an entry align cannot rewrite as misaligned ([30ebcc3](https://github.com/rvben/upd/commit/30ebcc35abe99482a16dd62911ee7aacb77f7fb9))
+- **audit**: check an npm range written without a complete version ([c230710](https://github.com/rvben/upd/commit/c230710b78a2e1330b52a452c036b22e4bb671dc))
+- **audit**: treat a uv constraint written with extras as the package's ([b1f50e1](https://github.com/rvben/upd/commit/b1f50e115b3d05392db6c4bb809bfcca81ca73ab))
+- **audit**: indent an inserted npm override with the file's own unit ([dc5cfce](https://github.com/rvben/upd/commit/dc5cfcec1332912af28bea6d757239051ce4e903))
+- **pypi**: read uv's UV_DEFAULT_INDEX and UV_INDEX variables ([bd05a8f](https://github.com/rvben/upd/commit/bd05a8ff0bb5e760c9e4ebdf3b73eba14ea3aa07))
+- **cargo**: report a wildcard requirement instead of rewriting it ([cee0e60](https://github.com/rvben/upd/commit/cee0e6004460381f96f2ef6cf4f8f5c124cfbdbd))
+- **update**: report a floor and an update in one manifest as one file ([862bc98](https://github.com/rvben/upd/commit/862bc983a66c5cfb6f86cf847446b9b471e0b4e1))
+- **audit**: warn that a pnpm, Yarn or Bun lockfile is not scanned ([15bbf0f](https://github.com/rvben/upd/commit/15bbf0f0d36ded38e1d50d644176d6513af98442))
+- **mise**: keep a declaration's v prefix when updating and aligning ([bfddf89](https://github.com/rvben/upd/commit/bfddf89fd5a9980eb47204f7060c78819473bf09))
+- **github**: follow the lock input in security fixes and count resolved advisories ([f0a89f0](https://github.com/rvben/upd/commit/f0a89f0207c3022536226423002a10221ec19906))
+- **update**: write a pre-release version with all its identifiers ([c1ae812](https://github.com/rvben/upd/commit/c1ae8124823f47e7d9d8bc763c6bc455aad76391))
+- **audit**: report an advisory whose details cannot be read ([8ba163e](https://github.com/rvben/upd/commit/8ba163ef837d132416ddc82d00b22f7d5e3984e7))
+- **audit**: fail a batch whose OSV answer does not match its queries ([581538d](https://github.com/rvben/upd/commit/581538d3a3b9cd0d9f414c257cbf5a562a662b39))
+- **lock**: refresh a Cargo workspace member's root lockfile ([efb06ab](https://github.com/rvben/upd/commit/efb06abffd366dfbf4806278f26941b3e8683181))
+
 ## [0.18.14](https://github.com/rvben/upd/compare/v0.18.13...v0.18.14) - 2026-12-16
 
 ### Added
