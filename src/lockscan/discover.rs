@@ -267,6 +267,29 @@ fn bounded_ancestors(start: &Path, scan_roots: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
+/// Lockfiles of Node package managers whose format is not read: the packages
+/// they record beyond `package.json` go unchecked, which is said once per file.
+fn warn_unscanned_node_locks(
+    dir: &Path,
+    seen_locks: &mut HashSet<PathBuf>,
+    warnings: &mut Vec<String>,
+) {
+    for (name, manager) in [
+        ("pnpm-lock.yaml", "pnpm"),
+        ("yarn.lock", "Yarn"),
+        ("bun.lock", "Bun"),
+        ("bun.lockb", "Bun"),
+    ] {
+        let lock = dir.join(name);
+        if lock.exists() && seen_locks.insert(lock.clone()) {
+            warnings.push(format!(
+                "{}: {manager} lockfiles are not scanned yet: transitive dependencies of this lockfile are not audited",
+                crate::path_display::display_path(&lock)
+            ));
+        }
+    }
+}
+
 pub fn discover_locks(files: &[(PathBuf, FileType)], scan_roots: &[PathBuf]) -> LockDiscovery {
     let mut discovery = LockDiscovery::default();
     let discovered: HashSet<&Path> = files.iter().map(|(p, _)| p.as_path()).collect();
@@ -293,10 +316,14 @@ pub fn discover_locks(files: &[(PathBuf, FileType)], scan_roots: &[PathBuf]) -> 
             ],
             FileType::PackageJson => {
                 let shrinkwrap = dir.join("npm-shrinkwrap.json");
+                let package_lock = dir.join("package-lock.json");
                 if shrinkwrap.exists() {
                     vec![(shrinkwrap, LockKind::Npm)]
+                } else if package_lock.exists() {
+                    vec![(package_lock, LockKind::Npm)]
                 } else {
-                    vec![(dir.join("package-lock.json"), LockKind::Npm)]
+                    warn_unscanned_node_locks(dir, &mut seen_locks, &mut discovery.warnings);
+                    vec![]
                 }
             }
             FileType::CargoToml => vec![(dir.join("Cargo.lock"), LockKind::Cargo)],
@@ -506,6 +533,53 @@ mod tests {
         assert!(d.locks.is_empty());
         assert_eq!(d.warnings.len(), 1);
         assert!(d.warnings[0].contains("npm workspaces are not yet supported"));
+    }
+
+    /// Only npm's lockfiles are read, so a project locked by another package
+    /// manager is warned about rather than reported as fully audited.
+    #[test]
+    fn a_lockfile_of_another_node_package_manager_is_reported_as_not_scanned() {
+        for (lock, manager) in [
+            ("pnpm-lock.yaml", "pnpm"),
+            ("yarn.lock", "Yarn"),
+            ("bun.lock", "Bun"),
+            ("bun.lockb", "Bun"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let pj = dir.path().join("package.json");
+            touch(&pj, r#"{ "name": "t" }"#);
+            touch(&dir.path().join(lock), "");
+            let files = vec![(pj, FileType::PackageJson)];
+
+            let d = discover_locks(&files, &[dir.path().to_path_buf()]);
+
+            assert!(d.locks.is_empty(), "{lock}");
+            assert_eq!(d.warnings.len(), 1, "{lock}: {:?}", d.warnings);
+            assert!(d.warnings[0].contains(lock), "{:?}", d.warnings);
+            assert!(
+                d.warnings[0].contains(&format!("{manager} lockfiles are not scanned")),
+                "{:?}",
+                d.warnings
+            );
+            assert!(d.warnings[0].contains("not audited"), "{:?}", d.warnings);
+        }
+    }
+
+    /// An npm lockfile beside another manager's is the one read, and records
+    /// the whole graph, so there is nothing to warn about.
+    #[test]
+    fn an_npm_lockfile_beside_another_managers_is_scanned_without_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let pj = dir.path().join("package.json");
+        touch(&pj, r#"{ "name": "t" }"#);
+        touch(&dir.path().join("package-lock.json"), "{}");
+        touch(&dir.path().join("yarn.lock"), "");
+        let files = vec![(pj, FileType::PackageJson)];
+
+        let d = discover_locks(&files, &[dir.path().to_path_buf()]);
+
+        assert_eq!(d.locks.len(), 1);
+        assert!(d.warnings.is_empty(), "{:?}", d.warnings);
     }
 
     #[test]

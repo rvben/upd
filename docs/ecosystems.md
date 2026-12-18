@@ -186,7 +186,8 @@ cooldown reaches each lockfile is under [Lockfiles](configuration.md#lockfiles).
 
 `audit` reads only npm's lockfiles. In a pnpm, Yarn or Bun project it checks
 the dependencies `package.json` declares, and the transitive packages the
-lockfile resolves are not audited.
+lockfile resolves are not audited. The audit says so in a warning naming the
+lockfile, and reports its status as `incomplete`; the exit code is unchanged.
 
 Version specifiers keep their shape when updated:
 
