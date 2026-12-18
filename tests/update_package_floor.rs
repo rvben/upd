@@ -281,6 +281,65 @@ async fn lock_only_package_glob_floors_from_mocked_registry_dry_run() {
     assert_eq!(pyproject, PYPROJECT_BARE, "dry run must not write");
 }
 
+/// A floor and an ordinary update written to one manifest are one file in the
+/// report: a single `files[]` entry holding both, counted once in
+/// `files_with_changes`.
+#[tokio::test]
+async fn a_floor_and_an_update_in_one_manifest_are_one_file() {
+    let server = wiremock::MockServer::start().await;
+    mount_pypi_latest(&server, "direct", "2.0.0").await;
+    mount_pypi_latest(&server, "lockonly", "0.49.1").await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(
+        tmp.path().join("pyproject.toml"),
+        "[project]\nname = \"t\"\nversion = \"1.0.0\"\ndependencies = [\"direct==1.0.0\"]\n",
+    )
+    .unwrap();
+    fs::write(tmp.path().join("uv.lock"), uv_lock_at("lockonly", "0.40.0")).unwrap();
+
+    let (stdout, stderr, code) = run_with_env(
+        &[
+            "update",
+            "--package",
+            "direct",
+            "--package",
+            "lockonly",
+            "--min-age",
+            "0",
+            "--format",
+            "json",
+            "--no-cache",
+            ".",
+        ],
+        tmp.path(),
+        &[("UV_INDEX_URL", &server.uri())],
+    );
+
+    assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let files = json["files"].as_array().unwrap();
+    let pyproject: Vec<_> = files
+        .iter()
+        .filter(|f| f["path"] == "pyproject.toml")
+        .collect();
+    assert_eq!(pyproject.len(), 1, "{files:#?}");
+    let packages: Vec<_> = pyproject[0]["updates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| u["package"].as_str().unwrap())
+        .collect();
+    assert_eq!(packages, ["direct", "lockonly"], "{files:#?}");
+    assert_eq!(json["summary"]["files_scanned"], 1, "{}", json["summary"]);
+    assert_eq!(
+        json["summary"]["files_with_changes"], 1,
+        "{}",
+        json["summary"]
+    );
+    assert_eq!(json["summary"]["updates_total"], 2, "{}", json["summary"]);
+}
+
 /// FORWARD GUARD, vacuous in v1. An annotated Makefile pinning the same
 /// lock-only name must not suppress the `constraint-dependencies` floor. Today
 /// it cannot: the occurrence is keyed `Lang::Annotated` and

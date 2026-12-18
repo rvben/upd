@@ -3916,24 +3916,29 @@ fn emit_update_json(input: UpdateReportInput<'_>, bounded: &BoundedOutputParams<
             },
         );
     let floor_ignored: usize = floor_reports.iter().map(|r| r.ignored.len()).sum();
-    let floor_files_with_changes = floor_reports
+    // A floor can be written to a manifest the update also changed, so files
+    // with changes are counted by path.
+    let changed_paths: HashSet<String> = scanned
         .iter()
-        .filter(|r| {
-            r.updates
-                .iter()
-                .any(|entry| floor_entry_counts_as_update(entry.status))
+        .filter(|sf| {
+            file_has_manifest_changes(&sf.result) && !refresh_failed(lock_failures, &sf.path)
         })
-        .count();
+        .map(|sf| display_path(&sf.path))
+        .chain(
+            floor_reports
+                .iter()
+                .filter(|r| {
+                    r.updates
+                        .iter()
+                        .any(|entry| floor_entry_counts_as_update(entry.status))
+                })
+                .map(|r| r.path.clone()),
+        )
+        .collect();
 
     let summary = UpdateSummary {
         files_scanned: file_count,
-        files_with_changes: scanned
-            .iter()
-            .filter(|sf| {
-                file_has_manifest_changes(&sf.result) && !refresh_failed(lock_failures, &sf.path)
-            })
-            .count()
-            + floor_files_with_changes,
+        files_with_changes: changed_paths.len(),
         updates_total: total + floor_total,
         updates_major: major + floor_major,
         updates_minor: minor + floor_minor,
@@ -3963,7 +3968,44 @@ fn emit_update_json(input: UpdateReportInput<'_>, bounded: &BoundedOutputParams<
         skipped_floors: count_skipped_floors(&floor_reports),
     };
 
-    files.extend(floor_reports);
+    // One file is one entry: a floor written to a scanned manifest joins its
+    // report.
+    for floor in floor_reports {
+        match files.iter_mut().find(|file| file.path == floor.path) {
+            Some(file) => {
+                let upd::output::UpdateFileReport {
+                    path: _,
+                    file_type: _,
+                    lang: _,
+                    updates,
+                    pinned,
+                    ignored,
+                    checksum_updates,
+                    held_back,
+                    skipped_by_cooldown,
+                    skipped,
+                    capped,
+                    annotations,
+                    normalized,
+                    errors,
+                    warnings,
+                } = floor;
+                file.updates.extend(updates);
+                file.pinned.extend(pinned);
+                file.ignored.extend(ignored);
+                file.checksum_updates.extend(checksum_updates);
+                file.held_back.extend(held_back);
+                file.skipped_by_cooldown.extend(skipped_by_cooldown);
+                file.skipped.extend(skipped);
+                file.capped.extend(capped);
+                file.annotations.extend(annotations);
+                file.normalized.extend(normalized);
+                file.errors.extend(errors);
+                file.warnings.extend(warnings);
+            }
+            None => files.push(floor),
+        }
+    }
 
     let nested_lockfiles = nested_lockfiles
         .into_iter()
