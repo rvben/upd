@@ -891,19 +891,26 @@ impl Updater for PackageJsonUpdater {
                         }
 
                         let (_, current_version) = self.extract_version_info(version_str);
-
-                        // Skip invalid versions
-                        if semver::Version::parse(&current_version).is_err() {
-                            continue;
-                        }
-
                         let line_num = line_index.line_for(section, package);
-                        // npm versions have no Python-style upper-bound syntax.
-                        deps.push(ParsedDependency::new(
-                            package.clone(),
-                            current_version,
-                            line_num,
-                        ));
+
+                        if semver::Version::parse(&current_version).is_ok() {
+                            // npm versions have no Python-style upper-bound syntax.
+                            deps.push(ParsedDependency::new(
+                                package.clone(),
+                                current_version,
+                                line_num,
+                            ));
+                        } else if let Some(floor) = lower_bound_anchor(version_str) {
+                            // A range like "4.17", "1.2.x" or ">=1.2.3 <2" names
+                            // its floor without spelling it as a complete
+                            // version. Audit reads the floor; align compares
+                            // and rewrites the text as written, which is not
+                            // this version, so it leaves the entry alone.
+                            deps.push(
+                                ParsedDependency::new(package.clone(), floor, line_num)
+                                    .with_bumpable(false),
+                            );
+                        }
                     }
                 }
             }
@@ -1009,6 +1016,47 @@ mod tests {
         assert!(result.updated.is_empty());
         assert!(result.errors.is_empty());
         assert!(updater.parse_dependencies(file.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_range_written_without_a_complete_version_is_parsed_at_its_floor() {
+        let mut file = NamedTempFile::with_suffix(".json").unwrap();
+        write!(
+            file,
+            r#"{{"dependencies": {{
+  "lodash": "4.17",
+  "left-pad": "1.2.x",
+  "chalk": "^1.2",
+  "debug": ">=1.2.3 <2",
+  "ms": "1.2.3 - 2.0.0",
+  "either": "^1 || ^2",
+  "minimist": "1.2.0"
+}}}}"#
+        )
+        .unwrap();
+
+        let deps = PackageJsonUpdater::new()
+            .parse_dependencies(file.path())
+            .unwrap();
+        let mut found: Vec<(&str, &str, bool)> = deps
+            .iter()
+            .map(|d| (d.name.as_str(), d.version.as_str(), d.is_bumpable))
+            .collect();
+        found.sort();
+
+        // Each range is audited at the release its floor names. The text in
+        // the manifest is not that version, so align must not rewrite it.
+        assert_eq!(
+            found,
+            vec![
+                ("chalk", "1.2.0", false),
+                ("debug", "1.2.3", false),
+                ("left-pad", "1.2.0", false),
+                ("lodash", "4.17.0", false),
+                ("minimist", "1.2.0", true),
+                ("ms", "1.2.3", false),
+            ]
+        );
     }
 
     #[tokio::test]

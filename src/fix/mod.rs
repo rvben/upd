@@ -296,7 +296,7 @@ fn route_manifest_covered(
                     to_version: Some(to_version.to_string()),
                     method: Some(FixKind::ManifestEdit.method()),
                     path: Some(owner.manifest.clone()),
-                    reason: "no bumpable manifest entry (e.g. a commit-pinned version)".to_string(),
+                    reason: "no bumpable manifest entry (a commit-pinned version, or a range written without a complete version)".to_string(),
                     no_fixed_version: false,
                 });
                 continue;
@@ -411,7 +411,7 @@ fn route_no_provenance(
                 to_version: Some(to_version.to_string()),
                 method: Some(FixKind::ManifestEdit.method()),
                 path: Some(occ.file_path.clone()),
-                reason: "no bumpable manifest entry (e.g. a commit-pinned version)".to_string(),
+                reason: "no bumpable manifest entry (a commit-pinned version, or a range written without a complete version)".to_string(),
                 no_fixed_version: false,
             });
             continue;
@@ -607,9 +607,12 @@ fn route_npm_lock_only(
             });
         }
         Some(d) => {
+            // The companion edit rewrites the occurrence's version text, so
+            // an entry read at a floor it does not spell (an npm "4.17")
+            // has nothing to rewrite.
             let occ = matching_occurrences(packages, &norm, pkg.ecosystem)
                 .into_iter()
-                .find(|o| o.file_path == host);
+                .find(|o| o.file_path == host && o.is_bumpable);
             match occ {
                 Some(o) => {
                     sink.floor_targets.push(FixTarget {
@@ -2015,7 +2018,7 @@ mod tests {
         assert_eq!(routing.unfixable.len(), 1);
         assert_eq!(
             routing.unfixable[0].reason,
-            "no bumpable manifest entry (e.g. a commit-pinned version)"
+            "no bumpable manifest entry (a commit-pinned version, or a range written without a complete version)"
         );
     }
 
@@ -2207,6 +2210,48 @@ mod tests {
             )],
         );
         let packages = HashMap::new();
+
+        let routing = route_fix_targets(&audit, &prov, &packages, &FixReleases::new());
+
+        assert!(routing.targets.is_empty());
+        assert_eq!(routing.unfixable.len(), 1);
+        assert_eq!(
+            routing.unfixable[0].reason,
+            "direct dependency \"examplepkg\" has a spec upd cannot bump; floor it manually"
+        );
+    }
+
+    #[test]
+    fn npm_own_name_direct_with_an_unbumpable_occurrence_is_unfixable() {
+        // A direct "4.17" is read at its floor 4.17.0 for audit, but the
+        // manifest text is not that version, so a companion edit from it
+        // matches nothing and a $name override would defer to an unbumped
+        // spec.
+        let audit = audit_of(vec![vulnerable(
+            pkg("examplepkg", "1.2.0", Ecosystem::Npm),
+            vec![vuln("GHSA-1", Some("1.5.0"))],
+        )]);
+        let prov = prov_index(
+            vec![(
+                ("examplepkg", "1.2.0", "npm"),
+                vec![lock_only_prov("proj/package-lock.json", LockKind::Npm)],
+            )],
+            vec![(
+                "proj/package.json",
+                vec![direct("examplepkg", "examplepkg", "1.2")],
+            )],
+        );
+        let packages = HashMap::from([(
+            ("examplepkg".to_string(), Lang::Node),
+            vec![occ(
+                "proj/package.json",
+                FileType::PackageJson,
+                "1.2.0",
+                Some(5),
+                "examplepkg",
+                false,
+            )],
+        )]);
 
         let routing = route_fix_targets(&audit, &prov, &packages, &FixReleases::new());
 
@@ -2533,7 +2578,7 @@ mod tests {
         let u = &routing.unfixable[0];
         assert_eq!(
             u.reason,
-            "no bumpable manifest entry (e.g. a commit-pinned version)"
+            "no bumpable manifest entry (a commit-pinned version, or a range written without a complete version)"
         );
         assert!(!u.no_fixed_version);
     }
