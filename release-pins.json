@@ -1,20 +1,20 @@
 {
   "assets": {
     "aarch64-unknown-linux-gnu": {
-      "name": "upd-v0.18.14-aarch64-unknown-linux-gnu.tar.gz",
-      "sha256": "411fbafbeb3a58faf3a110edb65a1c05240995bf2b49a61bc99fa6b2eb28d8ee"
+      "name": "upd-v0.19.0-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "a153a033d8bb722910bd1455aae4cca3eb01f5a374bdbe69c8ea17541ff8372a"
     },
     "x86_64-unknown-linux-gnu": {
-      "name": "upd-v0.18.14-x86_64-unknown-linux-gnu.tar.gz",
-      "sha256": "110a6909743b1ac207180843246a0fdd7275b72b294eb791efe735b8f4c74b82"
+      "name": "upd-v0.19.0-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "fe46f6b072276a3879c24036a8e393fe4998d261a6e3fcef70ee8f32ebff293f"
     },
     "x86_64-unknown-linux-musl": {
-      "name": "upd-v0.18.14-x86_64-unknown-linux-musl.tar.gz",
-      "sha256": "543d9ced9ef0815bdf791f3ad7eb1afd9cbfd5cc530013f8973d923bedc508c1"
+      "name": "upd-v0.19.0-x86_64-unknown-linux-musl.tar.gz",
+      "sha256": "9bc2cdf2669adba3ccb12fd138fa87d120f19e2c8e279f26e0ac0cccd904c36e"
     }
   },
-  "image": "ghcr.io/rvben/upd:v0.18.14@sha256:ac65706582b423cfb0872655629a359d60b6d3949e32598017e1a3d2c250220a",
-  "release_commit": "8a596eccb536979784f42cd4e2513fb097da9a34",
+  "image": "ghcr.io/rvben/upd:v0.19.0@sha256:4080e10430fa444f7a12a7ed19cac8b111a54a7a35ee49b480a4eb2fde8166cc",
+  "release_commit": "2bc5386fb42b002c0a0636085b6e7815f6ecebcb",
   "schema": 1,
-  "version": "v0.18.14"
+  "version": "v0.19.0"
 }
