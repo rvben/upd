@@ -1,4 +1,7 @@
-.PHONY: build check-targets test-tools rust-components target-toolchain release release-target test test-verbose lint lint-actions fmt fmt-check release-pins-check check ci clean run run-release install release-patch release-minor release-major
+# The minimum supported Rust version, as a rustup toolchain name.
+MSRV = $(shell sed -n 's/^rust-version = "\(.*\)"$$/\1/p' Cargo.toml)
+
+.PHONY: build check-targets msrv test-tools rust-components target-toolchain release release-target test test-verbose lint lint-actions fmt fmt-check release-pins-check check ci clean run run-release install release-patch release-minor release-major
 
 # Build debug binary
 build:
@@ -7,6 +10,12 @@ build:
 # Compile every target, tests included, for TARGET (default: the host)
 check-targets:
 	cargo check --locked --all-targets $(if $(TARGET),--target $(TARGET))
+
+# Check that the crate builds on the declared minimum supported Rust version,
+# installing that toolchain first (the runner's rustup has only the pinned one).
+msrv:
+	rustup toolchain install $(MSRV) --profile minimal
+	cargo +$(MSRV) check --locked --all-targets
 
 # Install the tools the test suite needs beyond Rust; some integration tests
 # run uv. Every workflow that runs the suite runs this target, so none can

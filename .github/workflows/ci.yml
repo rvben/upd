@@ -79,6 +79,17 @@ jobs:
       - name: Compile tests
         run: make check-targets TARGET=${{ matrix.target }}
 
+  msrv:
+    name: Minimum supported Rust version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the minimum supported Rust version
+        run: make msrv
+
   actions:
     name: Lint workflows
     runs-on: ubuntu-latest
