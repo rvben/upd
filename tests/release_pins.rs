@@ -268,7 +268,22 @@ fn ci_and_release_jobs_install_only_the_tools_they_use() {
     );
     assert!(RELEASE_WORKFLOW.contains("mise exec github:PyO3/maturin -- maturin sdist"));
     assert!(RELEASE_WORKFLOW.contains("mise exec cargo:cargo-zigbuild -- cargo zigbuild"));
-    assert_eq!(CI_WORKFLOW.matches("run: mise install rust").count(), 1);
+    assert_eq!(CI_WORKFLOW.matches("run: make target-toolchain").count(), 1);
+    assert!(!CI_WORKFLOW.contains("run: mise install"));
+    let recipe: Vec<&str> = include_str!("../Makefile")
+        .split_once("\ntarget-toolchain:\n")
+        .expect("the Makefile should have a target-toolchain target")
+        .1
+        .lines()
+        .take_while(|line| line.starts_with('\t'))
+        .map(str::trim)
+        .filter(|line| line.contains("mise"))
+        .collect();
+    assert_eq!(
+        recipe,
+        ["mise install rust"],
+        "target-toolchain must install Rust and no other configured tool"
+    );
     assert!(RELEASE_WORKFLOW.contains("mise install cargo-binstall"));
     assert!(!RELEASE_WORKFLOW.contains("mise install cargo:cargo-binstall"));
     assert!(RELEASE_WORKFLOW.contains("run: mise install github:PyO3/maturin"));

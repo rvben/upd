@@ -1,4 +1,4 @@
-.PHONY: build check-targets test-tools release test test-verbose lint lint-actions fmt fmt-check release-pins-check check ci clean run run-release install release-patch release-minor release-major
+.PHONY: build check-targets test-tools rust-components target-toolchain release release-target test test-verbose lint lint-actions fmt fmt-check release-pins-check check ci clean run run-release install release-patch release-minor release-major
 
 # Build debug binary
 build:
@@ -24,6 +24,21 @@ test-tools:
 # Build release binary
 release:
 	cargo build --release --locked
+
+# Build the release binary for TARGET.
+release-target:
+	@test -n "$(TARGET)" || { echo "usage: make release-target TARGET=<triple>" >&2; exit 2; }
+	cargo build --release --locked --target $(TARGET)
+
+# Add the formatter and linter to the active toolchain.
+rust-components:
+	rustup component add rustfmt clippy
+
+# Install the mise-pinned Rust and the standard library for TARGET.
+target-toolchain:
+	@test -n "$(TARGET)" || { echo "usage: make target-toolchain TARGET=<triple>" >&2; exit 2; }
+	mise install rust
+	rustup target add $(TARGET)
 
 # Run all tests
 # Several registry tests intentionally exercise process-global credential and

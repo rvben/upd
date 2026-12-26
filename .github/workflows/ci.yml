@@ -32,7 +32,7 @@ jobs:
         run: make test-tools
 
       - name: Install Rust components
-        run: rustup component add rustfmt clippy
+        run: make rust-components
 
       - name: Cache cargo
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -70,14 +70,11 @@ jobs:
           # Later steps run `mise install`, which queries the GitHub API.
           persist_github_token: true
 
-      - name: Install Rust
-        run: mise install rust
-
-      - name: Install Rust target
-        run: rustup target add ${{ matrix.target }}
+      - name: Install Rust and the target
+        run: make target-toolchain TARGET=${{ matrix.target }}
 
       - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: make release-target TARGET=${{ matrix.target }}
 
       - name: Compile tests
         run: make check-targets TARGET=${{ matrix.target }}
