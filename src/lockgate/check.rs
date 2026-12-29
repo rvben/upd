@@ -140,6 +140,7 @@ impl Source {
             | LockfileType::BunLock
             | LockfileType::BunLockb
             | LockfileType::DenoLock
+            | LockfileType::BloodLock
             | LockfileType::GoSum
             | LockfileType::PackagesLockJson
             | LockfileType::TerraformLock => None,

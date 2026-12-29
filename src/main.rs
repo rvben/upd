@@ -45,13 +45,13 @@ use upd::registry::{
     RubyGemsRegistry, TerraformRegistry,
 };
 use upd::updater::{
-    ActionShaUpdate, AnnotatedUpdater, BumpFilter, BumpKind, CargoTomlUpdater, CsprojUpdater,
-    DEFAULT_UPDATE_ACTION_SHAS, DenoUpdater, DiscoverOptions, DockerUpdater, FileType,
-    FlakeLockUpdater, GemfileUpdater, GithubActionsUpdater, GoModUpdater, GradleUpdater, HeldWrite,
-    Lang, MiseUpdater, PackageJsonUpdater, ParseWarnings, PreCommitUpdater, PyProjectUpdater,
-    RegistryRoute, RegistrySet, RequirementsUpdater, SkipStatus, SkippedUpdate, TerraformUpdater,
-    UpdateOptions, UpdateResult, Updater, classify_bump, discover_files_with, read_file_safe,
-    update_with_annotations, write_file_atomic,
+    ActionShaUpdate, AnnotatedUpdater, BloodUpdater, BumpFilter, BumpKind, CargoTomlUpdater,
+    CsprojUpdater, DEFAULT_UPDATE_ACTION_SHAS, DenoUpdater, DiscoverOptions, DockerUpdater,
+    FileType, FlakeLockUpdater, GemfileUpdater, GithubActionsUpdater, GoModUpdater, GradleUpdater,
+    HeldWrite, Lang, MiseUpdater, PackageJsonUpdater, ParseWarnings, PreCommitUpdater,
+    PyProjectUpdater, RegistryRoute, RegistrySet, RequirementsUpdater, SkipStatus, SkippedUpdate,
+    TerraformUpdater, UpdateOptions, UpdateResult, Updater, classify_bump, discover_files_with,
+    read_file_safe, update_with_annotations, write_file_atomic,
 };
 use upd::version::{compare_versions, written_version};
 
@@ -1683,6 +1683,33 @@ fn jsr_not_audited_warnings(
     )]
 }
 
+/// The Blood counterpart of [`jsr_not_audited_warnings`]: `package.blood`
+/// git deps are real packages with real versions, but OSV indexes no Blood
+/// ecosystem for them, so they are left out of the audit and named here
+/// rather than passed over in silence.
+fn blood_not_audited_warnings(
+    packages: &HashMap<(String, Lang), Vec<PackageOccurrence>>,
+) -> Vec<String> {
+    let mut names: BTreeSet<&str> = BTreeSet::new();
+    for ((_, lang), occurrences) in packages {
+        if *lang != Lang::Blood {
+            continue;
+        }
+        for occurrence in occurrences {
+            if occurrence.is_bumpable {
+                names.insert(occurrence.original_name.as_str());
+            }
+        }
+    }
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let listed = names.into_iter().collect::<Vec<_>>().join(", ");
+    vec![format!(
+        "Blood git dependencies are not audited: OSV indexes no Blood ecosystem ({listed})"
+    )]
+}
+
 /// Classify an anyhow error into a clispec structured error kind and exit code.
 /// Levenshtein edit distance between two ASCII-ish strings.
 fn levenshtein(a: &str, b: &str) -> usize {
@@ -2598,6 +2625,7 @@ async fn run_update_with_github(
     let deno_updater = Arc::new(DenoUpdater::new(
         Arc::clone(&jsr) as Arc<dyn upd::registry::Registry>
     ));
+    let blood_updater = Arc::new(BloodUpdater::new());
 
     // Wrap registries in Arc for parallel processing
     let pypi = Arc::new(pypi);
@@ -2661,6 +2689,7 @@ async fn run_update_with_github(
             &csproj_updater,
             &docker_updater,
             &deno_updater,
+            &blood_updater,
             &annotated_updater,
             &cache,
             cache_enabled,
@@ -2748,6 +2777,7 @@ async fn run_update_with_github(
             let terraform_updater = Arc::clone(&terraform_updater);
             let docker_updater = Arc::clone(&docker_updater);
             let deno_updater = Arc::clone(&deno_updater);
+            let blood_updater = Arc::clone(&blood_updater);
             let annotated_updater = Arc::clone(&annotated_updater);
 
             async move {
@@ -2770,6 +2800,11 @@ async fn run_update_with_github(
                     FileType::DenoJson => {
                         deno_updater
                             .update(&path, npm.as_ref(), update_options.clone())
+                            .await
+                    }
+                    FileType::PackageBlood => {
+                        blood_updater
+                            .update(&path, github_releases.as_ref(), update_options.clone())
                             .await
                     }
                     FileType::CargoToml => {
@@ -4073,6 +4108,7 @@ async fn run_interactive_update(
     csproj_updater: &Arc<CsprojUpdater>,
     docker_updater: &Arc<DockerUpdater>,
     deno_updater: &Arc<DenoUpdater>,
+    blood_updater: &Arc<BloodUpdater>,
     annotated_updater: &Arc<AnnotatedUpdater>,
     cache: &Arc<std::sync::Mutex<Cache>>,
     cache_enabled: bool,
@@ -4163,6 +4199,11 @@ async fn run_interactive_update(
             FileType::DenoJson => {
                 deno_updater
                     .update(path, npm.as_ref(), dry_run_options.clone())
+                    .await
+            }
+            FileType::PackageBlood => {
+                blood_updater
+                    .update(path, github_releases.as_ref(), dry_run_options.clone())
                     .await
             }
             FileType::CargoToml => {
@@ -5027,6 +5068,7 @@ pub(crate) fn build_audit_packages(
             || *lang == Lang::GithubReleases
             || *lang == Lang::Gradle
             || *lang == Lang::Nix
+            || *lang == Lang::Blood
             || *lang == Lang::Annotated
         {
             continue;
@@ -5051,6 +5093,7 @@ pub(crate) fn build_audit_packages(
             | Lang::GithubReleases
             | Lang::Gradle
             | Lang::Nix
+            | Lang::Blood
             | Lang::Annotated => {
                 unreachable!("filtered above")
             }
@@ -5256,6 +5299,9 @@ async fn run_audit(cli: &Cli) -> Result<()> {
     // leaving them out silently (build_audit_packages audits only the npm:
     // half of an import map).
     coverage_warnings.extend(jsr_not_audited_warnings(&packages));
+    // A Blood manifest's git deps name no OSV ecosystem either; say so
+    // instead of leaving them out of the audit silently.
+    coverage_warnings.extend(blood_not_audited_warnings(&packages));
 
     // Convert to audit packages (deduplicate by name+version+ecosystem)
     let package_filter = PackageFilter::new(cli.packages.clone()).map_err(anyhow::Error::msg)?;
@@ -5930,6 +5976,7 @@ fn build_sarif_occurrences(
             || *lang == Lang::GithubReleases
             || *lang == Lang::Gradle
             || *lang == Lang::Nix
+            || *lang == Lang::Blood
             || *lang == Lang::Annotated
         {
             continue;
@@ -5953,6 +6000,7 @@ fn build_sarif_occurrences(
             | Lang::GithubReleases
             | Lang::Gradle
             | Lang::Nix
+            | Lang::Blood
             | Lang::Annotated => {
                 unreachable!("filtered above")
             }
@@ -6141,6 +6189,7 @@ fn print_alignment(alignment: &PackageAlignment, _dry_run: bool) {
         Lang::Python => "",
         Lang::Node => " (npm)",
         Lang::Deno => " (deno)",
+        Lang::Blood => " (blood)",
         Lang::Rust => " (cargo)",
         Lang::Go => " (go)",
         Lang::Ruby => " (rubygems)",
@@ -6542,6 +6591,7 @@ fn apply_version_updates_with_checksums(
                 apply_package_json_version(&mut document, update, &target_version)
             }
             FileType::DenoJson => apply_deno_version(&mut document, update, &target_version),
+            FileType::PackageBlood => apply_blood_version(&mut document, update, &target_version),
             FileType::CargoToml => apply_cargo_toml_version(&mut document, update, &target_version),
             FileType::GoMod => apply_go_mod_version(&mut document, update, &target_version),
             FileType::Gemfile => apply_gemfile_version(&mut document, update, &target_version),
@@ -6782,6 +6832,30 @@ fn apply_pyproject_version(
 /// and the version token behind the scheme's `@`, so the scheme spelling and
 /// any subpath survive. A key that does not spell the package name fails to
 /// apply and is reported, never guessed around.
+fn apply_blood_version(
+    document: &mut TextDocument,
+    update: &VersionEdit<'_>,
+    target_version: &str,
+) -> bool {
+    // The rewrite goes through the Blood updater's own scanner, so an
+    // approved update lands on the exact tag byte range the scan recorded
+    // a version for - never on a look-alike tag string elsewhere.
+    let content = document.clone().into_content();
+    match BloodUpdater::apply_tag_update(
+        &content,
+        update.package,
+        update.old_version,
+        target_version,
+        update.line_num,
+    ) {
+        Some(updated) => {
+            *document = TextDocument::from_content(&updated);
+            true
+        }
+        None => false,
+    }
+}
+
 fn apply_deno_version(
     document: &mut TextDocument,
     update: &VersionEdit<'_>,
@@ -10334,6 +10408,51 @@ serde = "1.0.1"
         assert!(
             !warnings[0].contains("chalk"),
             "the npm: specifier is audited and never listed: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn test_blood_deps_never_reach_osv_and_are_named_as_not_audited() {
+        use std::path::PathBuf;
+
+        let tagged = PackageOccurrence {
+            file_path: PathBuf::from("package.blood"),
+            file_type: FileType::PackageBlood,
+            version: "v0.1.1".to_string(),
+            line_number: Some(4),
+            has_upper_bound: false,
+            original_name: "coag.campaign".to_string(),
+            is_bumpable: true,
+            registry: None,
+        };
+        let committed = PackageOccurrence {
+            file_path: PathBuf::from("package.blood"),
+            file_type: FileType::PackageBlood,
+            version: "9eb301877375bc51ee38c058022b820da106318a".to_string(),
+            line_number: Some(5),
+            has_upper_bound: false,
+            original_name: "thrombin".to_string(),
+            is_bumpable: false,
+            registry: None,
+        };
+        let packages = HashMap::from([(
+            ("blood deps".to_string(), Lang::Blood),
+            vec![tagged, committed],
+        )]);
+
+        // No OSV ecosystem indexes Blood names: querying one with a dep
+        // name would match whatever unrelated package shares it.
+        assert!(build_audit_packages(&packages, &[]).is_empty());
+
+        let warnings = blood_not_audited_warnings(&packages);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("coag.campaign") && warnings[0].contains("not audited"),
+            "the warning names the tag-pinned dep: {warnings:?}"
+        );
+        assert!(
+            !warnings[0].contains("thrombin"),
+            "a commit pin is not a release an audit could name: {warnings:?}"
         );
     }
 

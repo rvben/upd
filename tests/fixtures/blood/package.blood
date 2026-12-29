@@ -1,0 +1,11 @@
+/// A Blood package whose git dep is out of date: example/lib has v0.2.0
+/// tagged on the registry the test points at.
+Package {
+    name: "fixture"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "lib", source: .Git { url: "https://github.com/example/lib.git", tag: "v0.1.0", path: "lib" } }
+        Dep { name: "verify", source: .Blood }
+    ]
+}

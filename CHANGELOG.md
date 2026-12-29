@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **blood**: `package.blood` is a dependency ecosystem: `.Git` tag pins in `deps`/`test_deps` resolve through the GitHub releases registry under the repo each dep URL names, commit/branch pins and non-GitHub sources are reported as not examined, and `--lock` refreshes `package.lock` with `blood pkg lock`. `audit` reports tag-pinned deps as not audited
+
 ## [0.19.0](https://github.com/rvben/upd/compare/v0.18.14...v0.19.0) - 2026-12-18
 
 ### Added

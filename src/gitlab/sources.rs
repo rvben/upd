@@ -154,6 +154,7 @@ fn format(kind: LockfileType) -> Option<Format> {
         | LockfileType::BunLock
         | LockfileType::BunLockb
         | LockfileType::DenoLock
+        | LockfileType::BloodLock
         | LockfileType::GoSum
         | LockfileType::GemfileLock
         | LockfileType::PackagesLockJson
