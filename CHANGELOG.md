@@ -7,9 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.1](https://github.com/rvben/upd/compare/v0.19.0...v0.19.1) - 2026-12-30
+
 ### Added
 
 - **blood**: `package.blood` is a dependency ecosystem: `.Git` tag pins in `deps`/`test_deps` resolve through the GitHub releases registry under the repo each dep URL names, commit/branch pins and non-GitHub sources are reported as not examined, and `--lock` refreshes `package.lock` with `blood pkg lock`. `audit` reports tag-pinned deps as not audited
+
+### Fixed
+
+- **cache**: isolate GitHub release lookups by API endpoint ([89837b3](https://github.com/rvben/upd/commit/89837b3ca6164bbb1e5d490e6619540c911d201b))
+- **blood**: ignore comments when selecting workspace lockfiles ([faadc35](https://github.com/rvben/upd/commit/faadc35f2ef7630b840d8bb0ab8908950394df79))
+- **align**: group Blood dependencies by GitHub repository and name ([ec10051](https://github.com/rvben/upd/commit/ec100514cc76183d95a73871ff8a3203fdb66389))
+- **blood**: write the exact Git tag selected for each dependency ([f5a14d6](https://github.com/rvben/upd/commit/f5a14d6b42d17d13e3c06da93678589fd29ab2eb))
 
 ## [0.19.0](https://github.com/rvben/upd/compare/v0.18.14...v0.19.0) - 2026-12-18
 
