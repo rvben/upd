@@ -270,7 +270,23 @@ impl GitHubReleasesRegistry {
 
     pub fn new() -> Self {
         let token = Self::detect_token();
-        Self::with_api_url_and_token("https://api.github.com".to_string(), token)
+        Self::with_api_url_and_token(
+            Self::detect_api_url().unwrap_or_else(|| "https://api.github.com".to_string()),
+            token,
+        )
+    }
+
+    /// The GitHub API base URL the environment names, if any.
+    ///
+    /// `GITHUB_API_URL` mirrors `JSR_REGISTRY`/`NPM_REGISTRY`: the override
+    /// integration tests point at a local server, and GitHub Enterprise
+    /// instances (whose runners set the same variable) are reached the
+    /// same way.
+    pub fn detect_api_url() -> Option<String> {
+        match std::env::var("GITHUB_API_URL") {
+            Ok(url) if !url.trim().is_empty() => Some(url.trim().trim_end_matches('/').to_string()),
+            _ => None,
+        }
     }
 
     #[cfg(test)]

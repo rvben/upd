@@ -106,7 +106,7 @@ references and leave a parseable result. See the
 
 ## Features
 
-- **Multi-ecosystem**: Python, Node.js (npm, pnpm, Yarn and Bun lockfiles), Deno, Rust, Go, Ruby, .NET,
+- **Multi-ecosystem**: Python, Node.js (npm, pnpm, Yarn and Bun lockfiles), Deno, Blood, Rust, Go, Ruby, .NET,
   Gradle, Docker, Terraform, Nix flakes, GitHub Actions, pre-commit, Mise/asdf
 - **Dry-run by default**: nothing is written without `--apply`
 - **Fast**: parallel registry requests, with a 24-hour version cache

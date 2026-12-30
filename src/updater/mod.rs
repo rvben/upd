@@ -1,4 +1,5 @@
 mod annotated;
+mod blood;
 mod cargo_toml;
 mod csproj;
 mod deno;
@@ -21,6 +22,7 @@ pub use annotated::checksum::{
 };
 pub use annotated::validate_annotations;
 pub use annotated::{AnnotatedUpdater, ParseWarnings, RegistrySet, selection_reaches_annotations};
+pub use blood::BloodUpdater;
 pub use cargo_toml::CargoTomlUpdater;
 pub use csproj::CsprojUpdater;
 pub use deno::DenoUpdater;
@@ -1430,6 +1432,9 @@ pub enum Lang {
     /// A `deno.json`/`deno.jsonc` import map: `jsr:` specifiers resolve
     /// through JSR and `npm:` ones through npm.
     Deno,
+    /// A `package.blood` manifest: `.Git` tag pins resolve through the
+    /// GitHub releases registry under the repo each dep URL names.
+    Blood,
     Rust,
     Go,
     Ruby,
@@ -1460,6 +1465,7 @@ impl Lang {
             Lang::Python => "python",
             Lang::Node => "node",
             Lang::Deno => "deno",
+            Lang::Blood => "blood",
             Lang::Rust => "rust",
             Lang::Go => "go",
             Lang::Ruby => "ruby",
@@ -1493,7 +1499,7 @@ impl Lang {
             Lang::Ruby => "rubygems",
             Lang::DotNet => "nuget",
             Lang::Gradle => "gradle",
-            Lang::Actions | Lang::PreCommit | Lang::Mise | Lang::GithubReleases => {
+            Lang::Actions | Lang::PreCommit | Lang::Mise | Lang::GithubReleases | Lang::Blood => {
                 "github-releases"
             }
             Lang::Terraform => "terraform",
@@ -1509,6 +1515,7 @@ impl Lang {
             Lang::Python => "python",
             Lang::Node => "node",
             Lang::Deno => "deno",
+            Lang::Blood => "blood",
             Lang::Rust => "rust",
             Lang::Go => "go",
             Lang::Ruby => "ruby",
@@ -1535,6 +1542,9 @@ pub enum FileType {
     /// A `deno.json` or `deno.jsonc` configuration file, whose `imports` map
     /// is the project's dependency manifest.
     DenoJson,
+    /// A `package.blood` manifest, whose `.Git` tag pins are its
+    /// updatable dependencies.
+    PackageBlood,
     CargoToml,
     GoMod,
     Gemfile,
@@ -1563,6 +1573,7 @@ impl FileType {
             FileType::Requirements | FileType::PyProject => Lang::Python,
             FileType::PackageJson => Lang::Node,
             FileType::DenoJson => Lang::Deno,
+            FileType::PackageBlood => Lang::Blood,
             FileType::CargoToml => Lang::Rust,
             FileType::GoMod => Lang::Go,
             FileType::Gemfile => Lang::Ruby,
@@ -1603,6 +1614,7 @@ impl FileType {
             FileType::PyProject => "pyproject",
             FileType::PackageJson => "package_json",
             FileType::DenoJson => "deno_json",
+            FileType::PackageBlood => "package_blood",
             FileType::CargoToml => "cargo_toml",
             FileType::GoMod => "go_mod",
             FileType::Gemfile => "gemfile",
@@ -1683,6 +1695,10 @@ impl FileType {
 
         if file_name == "deno.json" || file_name == "deno.jsonc" {
             return Some(FileType::DenoJson);
+        }
+
+        if file_name == "package.blood" {
+            return Some(FileType::PackageBlood);
         }
 
         if file_name == "package.json" {
@@ -4607,6 +4623,7 @@ mod tests {
         FileType::PyProject,
         FileType::PackageJson,
         FileType::DenoJson,
+        FileType::PackageBlood,
         FileType::CargoToml,
         FileType::GoMod,
         FileType::Gemfile,
@@ -4633,6 +4650,7 @@ mod tests {
                 | FileType::PyProject
                 | FileType::PackageJson
                 | FileType::DenoJson
+                | FileType::PackageBlood
                 | FileType::CargoToml
                 | FileType::GoMod
                 | FileType::Gemfile

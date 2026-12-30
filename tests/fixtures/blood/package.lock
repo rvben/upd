@@ -1,0 +1,13 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "lib"
+      url: "https://github.com/example/lib.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "0000000000000000000000000000000000000000"
+      hash: "blake3:000000000000000000000000000000000000000000000000000000000000"
+      path: "lib"
+    }
+  ]
+}

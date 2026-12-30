@@ -361,12 +361,12 @@ the way `--lang` spells it:
 | Kind | Accepted keys |
 | --- | --- |
 | Registry | `pypi`, `npm`, `crates.io`, `go-proxy`, `rubygems`, `nuget`, `gradle`, `github-releases`, `terraform`, `docker` |
-| Language | `python`, `node`, `rust`, `go`, `ruby`, `dotnet`, `gradle`, `actions`, `pre-commit`, `mise`, `github-releases`, `terraform`, `docker` |
+| Language | `python`, `node`, `blood`, `rust`, `go`, `ruby`, `dotnet`, `gradle`, `actions`, `pre-commit`, `mise`, `github-releases`, `terraform`, `docker` |
 
 The language is the narrower key, so where both are set the language wins. That
-matters most for GitHub releases, which answers for four languages at once: a
+matters most for GitHub releases, which answers for five languages at once: a
 `github-releases` window cannot say anything about pre-commit hooks without
-saying the same about Actions pins and mise tools.
+saying the same about Actions pins, mise tools and Blood git deps.
 
 ```toml
 [cooldown.ecosystem]

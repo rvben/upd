@@ -250,6 +250,48 @@ names, and OSV advisories index them exactly as package.json's entries. The
 and querying the npm index with a JSR name would match whatever npm package
 shares it, so upd skips them and says so in the audit's warnings.
 
+## Blood
+
+- `package.blood`: the `deps` and `test_deps` entries of a Blood package
+  manifest, selected with `--lang blood`
+
+Only `Dep` entries whose source is `.Git` with a `tag:` pin are updated:
+`Dep { name: "coag.campaign", source: .Git { url: "https://github.com/elcoosp/coag.git", tag: "v0.1.1", path: "campaign" } }`
+moves to the newest stable tag of the repository its URL names, resolved
+through the GitHub releases registry (the same client GitHub Actions,
+pre-commit and Mise entries use, so `GITHUB_TOKEN`, the `GITHUB_API_URL`
+override, the version cache and cooldown publish dates apply unchanged). Several deps on subfolders of one
+repository (`path:` differs, URL the same) move together: each is rewritten
+to that repository's newest tag. The tag keeps the manifest's own spelling:
+a bare `0.1.1` stays bare, a `v0.1.1` keeps its `v`, and a short pin (`v0.1`)
+stays at its precision unless `--full-precision` is given. A tag pin that
+is itself a pre-release follows newer pre-releases.
+
+Everything else in the manifest is left alone, and said so where it
+matters. `.Blood` sources fetch at the running compiler's own tag and
+`.Path` or sourceless deps name workspace folders, so they are not
+dependencies `upd` can look up. A `.Git` source pinned by `rev:` (a commit)
+or `branch:` (a movable ref) names no release to move to: it is reported
+as not examined rather than counted as up to date, and never rewritten -
+a commit pin is commonly chosen to match a compiler commit exactly. A
+`.Git` URL outside `github.com` is likewise reported as not examined.
+Comments, formatting, `caps` and every other byte of the file survive an
+update: only the bytes inside the tag string change.
+
+`align` compares a package across `package.blood` files by its dep name;
+commit and branch pins take part as not bumpable and are never aligned.
+
+`package.lock` is never hand-edited; `--lock` runs `blood pkg lock`. In a
+workspace (`workspace.blood`) the one lockfile lives at the root, so a
+member's refresh runs from the root. Blood has no release-age setting to
+pass a cooldown to, so with a cooldown configured the refresh is reported
+as not cooldown-gated and its new entries as not checked; the cooldown
+still decides which tags `upd` writes into the manifests.
+
+`audit` does not cover Blood: OSV indexes no Blood ecosystem, and querying
+another ecosystem's index with a dep name would match whatever unrelated
+package shares it. Tag-pinned deps are reported as not audited, by name.
+
 ## Rust
 
 - `Cargo.toml` (`[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`)

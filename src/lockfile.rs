@@ -74,6 +74,9 @@ pub enum LockfileType {
     /// deno's lockfile, written by `deno install --lockfile-only` for a
     /// `deno.json`/`deno.jsonc` manifest.
     DenoLock,
+    /// Blood's lockfile, written by `blood pkg lock` for a `package.blood`
+    /// manifest (at the workspace root, in a workspace).
+    BloodLock,
     CargoLock,
     GoSum,
     GemfileLock,
@@ -83,7 +86,7 @@ pub enum LockfileType {
 
 impl LockfileType {
     /// Every lockfile format upd knows.
-    pub const ALL: [LockfileType; 14] = [
+    pub const ALL: [LockfileType; 15] = [
         LockfileType::PoetryLock,
         LockfileType::UvLock,
         LockfileType::PackageLockJson,
@@ -93,6 +96,7 @@ impl LockfileType {
         LockfileType::BunLock,
         LockfileType::BunLockb,
         LockfileType::DenoLock,
+        LockfileType::BloodLock,
         LockfileType::CargoLock,
         LockfileType::GoSum,
         LockfileType::GemfileLock,
@@ -118,6 +122,7 @@ impl LockfileType {
             LockfileType::BunLock => "bun.lock",
             LockfileType::BunLockb => "bun.lockb",
             LockfileType::DenoLock => "deno.lock",
+            LockfileType::BloodLock => "package.lock",
             LockfileType::CargoLock => "Cargo.lock",
             LockfileType::GoSum => "go.sum",
             LockfileType::GemfileLock => "Gemfile.lock",
@@ -198,6 +203,7 @@ impl LockfileType {
                 "deno",
                 vec!["install".to_string(), "--lockfile-only".to_string()],
             ),
+            LockfileType::BloodLock => ("blood", vec!["pkg".to_string(), "lock".to_string()]),
             LockfileType::CargoLock => {
                 if changed.is_empty() {
                     (
@@ -242,6 +248,7 @@ impl LockfileType {
             | LockfileType::BunLock
             | LockfileType::BunLockb => Lang::Node,
             LockfileType::DenoLock => Lang::Deno,
+            LockfileType::BloodLock => Lang::Blood,
             LockfileType::CargoLock => Lang::Rust,
             LockfileType::GoSum => Lang::Go,
             LockfileType::GemfileLock => Lang::Ruby,
@@ -261,6 +268,7 @@ impl LockfileType {
             | LockfileType::BunLock
             | LockfileType::BunLockb => "package.json",
             LockfileType::DenoLock => "deno.json",
+            LockfileType::BloodLock => "package.blood",
             LockfileType::CargoLock => "Cargo.toml",
             LockfileType::GoSum => "go.mod",
             LockfileType::GemfileLock => "Gemfile",
@@ -306,6 +314,14 @@ pub fn refreshed_lockfiles(
 ) -> anyhow::Result<(Option<PathBuf>, Vec<LockfileType>)> {
     if let Some(owner) = cargo_workspace_root(manifest)? {
         return Ok(if containing_dir(&owner).join("Cargo.lock").exists() {
+            let lockfiles = detect_lockfiles(&owner);
+            (Some(owner), lockfiles)
+        } else {
+            (None, Vec::new())
+        });
+    }
+    if let Some(owner) = blood_workspace_root(manifest)? {
+        return Ok(if containing_dir(&owner).join("package.lock").exists() {
             let lockfiles = detect_lockfiles(&owner);
             (Some(owner), lockfiles)
         } else {
@@ -580,6 +596,128 @@ pub fn deno_workspace_root(manifest: &Path) -> anyhow::Result<Option<PathBuf>> {
     Ok(None)
 }
 
+/// The `members: [ ... ]` string list of a `workspace.blood`, or `None`
+/// when the file declares no `members:` field. Blood's workspace syntax
+/// is the struct literal `Workspace { members: ["pkg/*", ...] }`; the
+/// list holds only strings, so a quote-aware scan of the bracketed block
+/// after the field name reads exactly what Blood reads.
+fn blood_workspace_members(text: &str) -> Option<Vec<String>> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j] != b'"' {
+                    if bytes[j] == b'\\' {
+                        j += 1;
+                    }
+                    j += 1;
+                }
+                i = j + 1;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'm' if text[i..].starts_with("members")
+                && bytes
+                    .get(i + 7)
+                    .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_') =>
+            {
+                let mut j = i + 7;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if bytes.get(j) != Some(&b':') {
+                    return None;
+                }
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if bytes.get(j) != Some(&b'[') {
+                    return None;
+                }
+                let mut members = Vec::new();
+                j += 1;
+                while j < bytes.len() && bytes[j] != b']' {
+                    if bytes[j] == b'"' {
+                        let start = j + 1;
+                        let mut end = start;
+                        while end < bytes.len() && bytes[end] != b'"' {
+                            if bytes[end] == b'\\' {
+                                end += 1;
+                            }
+                            end += 1;
+                        }
+                        members.push(text[start..end].to_string());
+                        j = end + 1;
+                    } else {
+                        j += 1;
+                    }
+                }
+                return Some(members);
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// The root `package.blood` (which may not exist) of the Blood workspace
+/// that declares this manifest's directory a member, or `None` when no
+/// ancestor does.
+///
+/// Blood reads one `package.lock` per workspace, beside the root
+/// `workspace.blood`, so this is what a member's lock refresh runs
+/// against - the same shape as [`deno_workspace_root`]. Membership is
+/// what the root's `members:` list says, globs (`pkg/*`, `pkg/**`)
+/// included; a workspace root itself is not its own member and is found
+/// the ordinary way. The search stops at the first `workspace.blood`
+/// declaring members and at a repository boundary.
+pub fn blood_workspace_root(manifest: &Path) -> anyhow::Result<Option<PathBuf>> {
+    use anyhow::{Context, anyhow};
+    if manifest
+        .file_name()
+        .is_none_or(|name| name != "package.blood")
+    {
+        return Ok(None);
+    }
+    let manifest = std::fs::canonicalize(manifest).with_context(|| {
+        format!(
+            "Cannot locate {} before lockfile refresh",
+            manifest.display()
+        )
+    })?;
+    let directory = containing_dir(&manifest);
+    if directory.join(".git").exists() {
+        return Ok(None);
+    }
+    for root in directory.ancestors().skip(1) {
+        let candidate = root.join("workspace.blood");
+        if candidate.try_exists()? {
+            let text = std::fs::read_to_string(&candidate)?;
+            if let Some(members) = blood_workspace_members(&text) {
+                let members = crate::lockscan::discover::workspace_globs(&members, "members")
+                    .map_err(|_| anyhow!("Cannot read the `members` of {}", candidate.display()))?;
+                let relative = directory
+                    .strip_prefix(root)?
+                    .to_string_lossy()
+                    .replace(std::path::MAIN_SEPARATOR, "/");
+                return Ok(members
+                    .is_match(&relative)
+                    .then(|| root.join("package.blood")));
+            }
+        }
+        if root.join(".git").exists() {
+            break;
+        }
+    }
+    Ok(None)
+}
+
 /// Detect lockfiles in the directory containing the given manifest file
 pub fn detect_lockfiles(manifest_path: &Path) -> Vec<LockfileType> {
     let dir = containing_dir(manifest_path);
@@ -638,6 +776,18 @@ pub fn detect_lockfiles(manifest_path: &Path) -> Vec<LockfileType> {
     ) && dir.join("deno.lock").exists()
     {
         lockfiles.push(LockfileType::DenoLock);
+    }
+
+    // Blood's lockfile, only beside a package.blood manifest, as Deno's
+    // is beside deno.json. In a workspace the one lockfile lives at the
+    // root; `refreshed_lockfiles` reaches it through the root manifest.
+    if manifest_path
+        .file_name()
+        .map(|n| n == "package.blood")
+        .unwrap_or(false)
+        && dir.join("package.lock").exists()
+    {
+        lockfiles.push(LockfileType::BloodLock);
     }
 
     // Check for Rust lockfile (only if manifest is Cargo.toml)
@@ -1838,11 +1988,12 @@ mod tests {
             | LockfileType::BunLock
             | LockfileType::BunLockb
             | LockfileType::DenoLock
+            | LockfileType::BloodLock
             | LockfileType::CargoLock
             | LockfileType::GoSum
             | LockfileType::GemfileLock
             | LockfileType::PackagesLockJson
-            | LockfileType::TerraformLock => 14,
+            | LockfileType::TerraformLock => 15,
         };
         let distinct: std::collections::HashSet<_> = LockfileType::ALL.into_iter().collect();
         assert_eq!(distinct.len(), listed(LockfileType::UvLock));
@@ -3195,6 +3346,120 @@ mod cargo_workspace_tests {
         assert_eq!(
             refreshed_lockfiles(&root.join("crates/a/Cargo.toml")).unwrap(),
             (None, Vec::new())
+        );
+    }
+}
+
+#[cfg(test)]
+mod blood_workspace_tests {
+    use super::*;
+
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(containing_dir(path)).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    const ROOT_PACKAGE: &str = "Package { name: \"root\" }\n";
+    const MEMBER_PACKAGE: &str = "Package { name: \"member\" }\n";
+
+    #[test]
+    fn a_member_refreshes_its_workspace_roots_lockfile() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        write(
+            &root.join("workspace.blood"),
+            "Workspace {\n    members: [\"pkg/listed\", \"pkg/globbed/*\"]\n}\n",
+        );
+        write(&root.join("package.blood"), ROOT_PACKAGE);
+        write(&root.join("package.lock"), "Lock { deps: [] }\n");
+        for member in ["pkg/listed/package.blood", "pkg/globbed/one/package.blood"] {
+            write(&root.join(member), MEMBER_PACKAGE);
+            assert_eq!(
+                refreshed_lockfiles(&root.join(member)).unwrap(),
+                (
+                    Some(root.join("package.blood")),
+                    vec![LockfileType::BloodLock]
+                ),
+                "{member}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_declared_members_belong_to_the_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        write(
+            &root.join("workspace.blood"),
+            "Workspace { members: [\"listed\"] }\n",
+        );
+        write(&root.join("package.blood"), ROOT_PACKAGE);
+        write(&root.join("package.lock"), "Lock { deps: [] }\n");
+        write(&root.join("unlisted/package.blood"), MEMBER_PACKAGE);
+        write(&root.join("unlisted/package.lock"), "Lock { deps: [] }\n");
+        write(&root.join("listed/nested/package.blood"), MEMBER_PACKAGE);
+        // An undeclared directory keeps its own lockfile, or none.
+        assert_eq!(
+            refreshed_lockfiles(&root.join("unlisted/package.blood")).unwrap(),
+            (None, vec![LockfileType::BloodLock])
+        );
+        assert_eq!(
+            refreshed_lockfiles(&root.join("listed/nested/package.blood")).unwrap(),
+            (None, Vec::new())
+        );
+        // The root itself is found the ordinary way.
+        assert_eq!(
+            refreshed_lockfiles(&root.join("package.blood")).unwrap(),
+            (None, vec![LockfileType::BloodLock])
+        );
+    }
+
+    #[test]
+    fn a_member_of_a_workspace_without_a_lockfile_refreshes_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        write(
+            &root.join("workspace.blood"),
+            "Workspace { members: [\"a\"] }\n",
+        );
+        write(&root.join("a/package.blood"), MEMBER_PACKAGE);
+        // Blood reads only the root lockfile, so a stray one in the member
+        // is not what a refresh would rewrite.
+        write(&root.join("a/package.lock"), "Lock { deps: [] }\n");
+        assert_eq!(
+            refreshed_lockfiles(&root.join("a/package.blood")).unwrap(),
+            (None, Vec::new())
+        );
+    }
+
+    #[test]
+    fn the_search_stops_at_a_repository_boundary() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        write(
+            &root.join("workspace.blood"),
+            "Workspace { members: [\"inner\"] }\n",
+        );
+        write(&root.join("package.lock"), "Lock { deps: [] }\n");
+        std::fs::create_dir_all(root.join("inner/.git")).unwrap();
+        write(&root.join("inner/package.blood"), MEMBER_PACKAGE);
+        assert_eq!(
+            refreshed_lockfiles(&root.join("inner/package.blood")).unwrap(),
+            (None, Vec::new())
+        );
+    }
+
+    #[test]
+    fn a_standalone_package_detects_its_lockfile_beside_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let manifest = temp.path().join("package.blood");
+        write(&manifest, MEMBER_PACKAGE);
+        assert_eq!(detect_lockfiles(&manifest), Vec::<LockfileType>::new());
+        write(&temp.path().join("package.lock"), "Lock { deps: [] }\n");
+        assert_eq!(detect_lockfiles(&manifest), vec![LockfileType::BloodLock]);
+        assert_eq!(
+            LockfileType::BloodLock.command(&[]),
+            ("blood", vec!["pkg".to_string(), "lock".to_string()])
         );
     }
 }

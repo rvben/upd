@@ -199,6 +199,28 @@ async fn case(file_type: FileType, with_major: bool) -> Case {
             _servers: Vec::new(),
             _temp_dirs: Vec::new(),
         },
+        FileType::PackageBlood => Case {
+            file_name: "package.blood",
+            content: "Package {\n    name: \"fixture\"\n    version: \"0.1.0\"\n    deps: [\n        Dep { name: \"big\", source: .Git { url: \"https://github.com/example/big.git\", tag: \"v1.2.0\" } },\n        Dep { name: \"small\", source: .Git { url: \"https://github.com/example/small.git\", tag: \"v1.2.0\" } },\n        Dep { name: \"pinned\", source: .Git { url: \"https://github.com/example/pinned.git\", tag: \"v1.2.0\" } }\n    ]\n}\n"
+                .to_string(),
+            config: "[pin]\npinned = \"v1.2.5\"\n",
+            runner: Runner::Plain(Box::new(BloodUpdater::new())),
+            // Each dep resolves under the owner/repo its URL names.
+            registry: Box::new(
+                MockRegistry::new("github-releases")
+                    .with_version("example/big", if with_major { "v2.0.0" } else { "v1.2.0" })
+                    .with_version("example/small", "v1.3.0")
+                    .with_version("example/pinned", "v3.0.0"),
+            ),
+            major: Some("big"),
+            extras: vec![Extra {
+                package: "pinned",
+                kind: HeldWrite::Pin,
+            }],
+            sha_updates: false,
+            _servers: Vec::new(),
+            _temp_dirs: Vec::new(),
+        },
         FileType::GoMod => Case {
             file_name: "go.mod",
             content: "module example.com/fixture\n\nrequire (\n\t\
@@ -721,6 +743,7 @@ every_file_type!(
     PyProject,
     PackageJson,
     DenoJson,
+    PackageBlood,
     CargoToml,
     GoMod,
     Gemfile,

@@ -149,6 +149,7 @@ fn get_updater(file_type: FileType, warnings: ParseWarnings) -> Box<dyn Updater>
         // Parse-only: alignment never resolves, so no JSR client is built
         // here — the pattern MiseUpdater::new_parse_only() follows.
         FileType::DenoJson => Box::new(crate::updater::DenoUpdater::new_parse_only()),
+        FileType::PackageBlood => Box::new(crate::updater::BloodUpdater::new_parse_only()),
         FileType::CargoToml => Box::new(CargoTomlUpdater::new()),
         FileType::GoMod => Box::new(GoModUpdater::new()),
         FileType::Gemfile => Box::new(GemfileUpdater::new()),
@@ -340,6 +341,7 @@ pub(crate) fn is_stable_version(version: &str, lang: Lang) -> bool {
         | Lang::Mise
         | Lang::Terraform
         | Lang::GithubReleases
+        | Lang::Blood
         | Lang::Annotated => {
             // Tags follow no single grammar: a hyphen after the `+` can
             // still mark an early-access build (`23+25-ea-leyden`)
@@ -367,6 +369,7 @@ pub(crate) fn compare_versions(a: &str, b: &str, lang: Lang) -> std::cmp::Orderi
         | Lang::Mise
         | Lang::Terraform
         | Lang::GithubReleases
+        | Lang::Blood
         | Lang::Annotated
         | Lang::Docker => {
             let clean_a = a.trim_start_matches('v');
