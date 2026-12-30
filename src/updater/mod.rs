@@ -1032,6 +1032,9 @@ pub struct ParsedDependency {
     /// npm index covers, while a JSR route names a package no OSV ecosystem
     /// covers and is reported as not audited.
     pub registry: Option<RegistryRoute>,
+    /// Canonical GitHub owner/repo for Blood alignment. A local name alone
+    /// does not identify a dependency across manifests.
+    pub github_repo: Option<String>,
 }
 
 impl ParsedDependency {
@@ -1049,6 +1052,7 @@ impl ParsedDependency {
             has_upper_bound: false,
             is_bumpable: true,
             registry: None,
+            github_repo: None,
         }
     }
 

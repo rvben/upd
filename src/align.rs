@@ -49,6 +49,9 @@ pub struct PackageOccurrence {
     /// a deno.json's `npm:` specifiers audit as npm, its `jsr:` ones name
     /// packages no OSV ecosystem covers and are reported as not audited.
     pub registry: Option<RegistryRoute>,
+    /// Canonical GitHub owner/repo for Blood alignment. A local name alone
+    /// does not identify a dependency across manifests.
+    pub github_repo: Option<String>,
 }
 
 impl Default for PackageOccurrence {
@@ -64,6 +67,7 @@ impl Default for PackageOccurrence {
             original_name: String::new(),
             is_bumpable: true,
             registry: None,
+            github_repo: None,
         }
     }
 }
@@ -178,6 +182,7 @@ fn to_occurrence(dep: &ParsedDependency, path: &Path, file_type: FileType) -> Pa
         original_name: dep.name.clone(),
         is_bumpable: dep.is_bumpable,
         registry: dep.registry,
+        github_repo: dep.github_repo.clone(),
     }
 }
 
@@ -264,10 +269,18 @@ pub fn find_alignments(
     result
 }
 
-/// Split the occurrences of one image by tag variant. `1.25` and `1.24-alpine`
-/// name different builds, so neither can be raised to the other. Every other
-/// ecosystem has one line of versions per package.
+/// Only compare releases of the same Git repository or image variant.
+/// An unresolved Blood URL cannot establish a shared source.
 fn by_channel(occurrences: Vec<PackageOccurrence>, lang: Lang) -> Vec<Vec<PackageOccurrence>> {
+    if lang == Lang::Blood {
+        let mut repos: BTreeMap<String, Vec<PackageOccurrence>> = BTreeMap::new();
+        for occurrence in occurrences {
+            if let Some(repo) = &occurrence.github_repo {
+                repos.entry(repo.clone()).or_default().push(occurrence);
+            }
+        }
+        return repos.into_values().collect();
+    }
     if lang != Lang::Docker {
         return vec![occurrences];
     }

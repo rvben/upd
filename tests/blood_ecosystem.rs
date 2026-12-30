@@ -174,6 +174,43 @@ async fn lock_refresh_delegates_to_blood_pkg_lock() {
     assert!(after.contains(&format!("tag: \"{LIB_LATEST_TAG}\"")));
 }
 
+#[test]
+fn align_only_copies_exact_tags_between_matching_repositories() {
+    let dir = TempDir::new().unwrap();
+    let write = |folder: &str, url: &str, tag: &str| {
+        let path = dir.path().join(folder);
+        fs::create_dir(&path).unwrap();
+        let file = path.join("package.blood");
+        let text = FIXTURE_MANIFEST
+            .replace("https://github.com/example/lib.git", url)
+            .replace("v0.1.0", tag);
+        fs::write(&file, &text).unwrap();
+        (file, text)
+    };
+    let (old, before) = write("old", "git@github.com:Example/lib.git", "0.1");
+    let (new, latest) = write("new", "https://github.com/example/lib", "v0.2.3");
+    let (alias, text) = write("alias", "https://github.com/example/lib", "v0.1.0");
+    let mixed = text.replace("name: \"lib\"", "name: \"Lib\"");
+    fs::write(&alias, &mixed).unwrap();
+    let (other, unrelated) = write("other", "https://github.com/other/lib", "v1.0.0");
+    let (external, unknown) = write("external", "https://example.org/example/lib", "v2.0.0");
+
+    let (stdout, stderr, code) =
+        run_upd(&["align", "--apply", "."], dir.path(), "http://127.0.0.1:1");
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert_eq!(fs::read_to_string(other).unwrap(), unrelated);
+    assert_eq!(
+        fs::read_to_string(alias).unwrap(),
+        mixed.replace("v0.1.0", "v0.2.3")
+    );
+    assert_eq!(fs::read_to_string(external).unwrap(), unknown);
+    assert_eq!(fs::read_to_string(new).unwrap(), latest);
+    assert_eq!(
+        fs::read_to_string(old).unwrap(),
+        before.replace("\"0.1\"", "\"v0.2.3\"")
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn lang_filters_select_blood_files_like_any_ecosystem() {
     let (_server, github_api) = start_github().await;

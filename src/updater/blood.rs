@@ -461,8 +461,11 @@ impl BloodUpdater {
         scan(content)
             .into_iter()
             .map(|dep| {
-                ParsedDependency::new(dep.name.clone(), dep.pinned(), Some(dep.line_number))
-                    .with_bumpable(dep.is_bumpable())
+                let mut parsed =
+                    ParsedDependency::new(dep.name.clone(), dep.pinned(), Some(dep.line_number))
+                        .with_bumpable(dep.is_bumpable());
+                parsed.github_repo = github_repo(&dep.url).map(|repo| repo.to_ascii_lowercase());
+                parsed
             })
             .collect()
     }

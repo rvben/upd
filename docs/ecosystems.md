@@ -279,8 +279,9 @@ a commit pin is commonly chosen to match a compiler commit exactly. A
 Comments, formatting, `caps` and every other byte of the file survive an
 update: only the bytes inside the tag string change.
 
-`align` compares a package across `package.blood` files by its dep name;
-commit and branch pins take part as not bumpable and are never aligned.
+`align` compares tags only when the dependency name and GitHub repository
+match. SSH and HTTPS URLs for the same repository are equivalent. It skips
+commit and branch pins and sources outside GitHub.
 
 `package.lock` is never hand-edited; `--lock` runs `blood pkg lock`. In a
 workspace (`workspace.blood`) the one lockfile lives at the root, so a

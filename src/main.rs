@@ -6280,7 +6280,12 @@ fn apply_alignments(alignments: &[&PackageAlignment], full_precision: bool) -> R
                         &alignment.highest_version,
                         full_precision,
                     );
-                    (&alignment.package_name, occurrence, target)
+                    let name = if occurrence.file_type == FileType::PackageBlood {
+                        &occurrence.original_name
+                    } else {
+                        &alignment.package_name
+                    };
+                    (name, occurrence, target)
                 })
         })
         .collect();
@@ -10373,6 +10378,7 @@ serde = "1.0.1"
             original_name: "chalk".to_string(),
             is_bumpable: true,
             registry: Some(RegistryRoute::Npm),
+            github_repo: None,
         };
         let jsr_entry = PackageOccurrence {
             file_path: PathBuf::from("deno.json"),
@@ -10383,6 +10389,7 @@ serde = "1.0.1"
             original_name: "@std/path".to_string(),
             is_bumpable: true,
             registry: Some(RegistryRoute::Jsr),
+            github_repo: None,
         };
         let packages = HashMap::from([(
             ("deno deps".to_string(), Lang::Deno),
@@ -10424,6 +10431,7 @@ serde = "1.0.1"
             original_name: "coag.campaign".to_string(),
             is_bumpable: true,
             registry: None,
+            github_repo: None,
         };
         let committed = PackageOccurrence {
             file_path: PathBuf::from("package.blood"),
@@ -10434,6 +10442,7 @@ serde = "1.0.1"
             original_name: "thrombin".to_string(),
             is_bumpable: false,
             registry: None,
+            github_repo: None,
         };
         let packages = HashMap::from([(
             ("blood deps".to_string(), Lang::Blood),
