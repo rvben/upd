@@ -23,13 +23,12 @@ const LIB_LATEST_TAG: &str = "v0.2.0";
 
 /// A wiremock GitHub API answering the releases/latest lookup the GitHub
 /// releases registry makes for `example/lib`.
-async fn start_github() -> (MockServer, String) {
+async fn start_github(tag: &str) -> (MockServer, String) {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/repos/example/lib/releases/latest"))
         .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_string(format!(r#"{{"tag_name":"{LIB_LATEST_TAG}"}}"#)),
+            ResponseTemplate::new(200).set_body_string(format!(r#"{{"tag_name":"{tag}"}}"#)),
         )
         .mount(&server)
         .await;
@@ -43,6 +42,7 @@ fn run_upd(args: &[&str], cwd: &Path, github_api: &str) -> (String, String, i32)
     cmd.args(args)
         .current_dir(cwd)
         .env("NO_COLOR", "1")
+        .env("GITHUB_TOKEN", "local-test-only")
         .env("GITHUB_API_URL", github_api)
         .env("UPD_CACHE_DIR", cwd.join("upd-cache"));
     let output = cmd.output().expect("upd ran");
@@ -63,8 +63,33 @@ fn scaffold() -> (TempDir, PathBuf) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn github_cache_is_scoped_to_the_api_server_across_file_types() {
+    let (first, first_api) = start_github("v0.2.0").await;
+    let (second, second_api) = start_github("v0.3.0").await;
+    let (dir, _) = scaffold();
+    fs::write(
+        dir.path().join("version.sh"),
+        "VERSION=v0.1.0 # upd: github-releases example/lib\n",
+    )
+    .unwrap();
+    let latest = |api: &str, file: &str| {
+        let (stdout, stderr, code) =
+            run_upd(&["--dry-run", "--output", "json", file], dir.path(), api);
+        assert_eq!(code, 1, "{stdout}\n{stderr}");
+        let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        report["files"][0]["updates"][0]["latest"].clone()
+    };
+    assert_eq!(latest(&first_api, "package.blood"), "v0.2.0");
+    assert_eq!(latest(&second_api, "version.sh"), "v0.3.0");
+    assert_eq!(latest(&first_api, "version.sh"), "v0.2.0");
+    assert_eq!(latest(&second_api, "package.blood"), "v0.3.0");
+    assert_eq!(first.received_requests().await.unwrap().len(), 1);
+    assert_eq!(second.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn dry_run_reports_package_blood_updates_without_writing() {
-    let (_server, github_api) = start_github().await;
+    let (_server, github_api) = start_github(LIB_LATEST_TAG).await;
     let (dir, manifest) = scaffold();
 
     let (stdout, stderr, code) = run_upd(
@@ -99,7 +124,7 @@ async fn dry_run_reports_package_blood_updates_without_writing() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn apply_moves_the_tag_and_preserves_the_rest_of_the_file() {
-    let (_server, github_api) = start_github().await;
+    let (_server, github_api) = start_github(LIB_LATEST_TAG).await;
     let (dir, manifest) = scaffold();
 
     let (stdout, stderr, code) = run_upd(
@@ -122,7 +147,7 @@ async fn apply_moves_the_tag_and_preserves_the_rest_of_the_file() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn lock_refresh_delegates_to_blood_pkg_lock() {
-    let (_server, github_api) = start_github().await;
+    let (_server, github_api) = start_github(LIB_LATEST_TAG).await;
     let (dir, manifest) = scaffold();
 
     let bin_dir = TempDir::new().unwrap();
@@ -158,6 +183,7 @@ async fn lock_refresh_delegates_to_blood_pkg_lock() {
     ])
     .current_dir(dir.path())
     .env("NO_COLOR", "1")
+    .env("GITHUB_TOKEN", "local-test-only")
     .env("GITHUB_API_URL", &github_api)
     .env("UPD_CACHE_DIR", dir.path().join("upd-cache"))
     .env("PATH", &path);
@@ -213,7 +239,7 @@ fn align_only_copies_exact_tags_between_matching_repositories() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn lang_filters_select_blood_files_like_any_ecosystem() {
-    let (_server, github_api) = start_github().await;
+    let (_server, github_api) = start_github(LIB_LATEST_TAG).await;
     let (dir, _manifest) = scaffold();
 
     let (stdout, stderr, code) = run_upd(

@@ -2597,8 +2597,13 @@ async fn run_update_with_github(
     if cli.verbose && GitHubReleasesRegistry::detect_token().is_some() {
         eprintln!("{}", "Using authenticated GitHub access".cyan());
     }
-    let github_releases =
-        CachedRegistry::new(github_releases_registry, Arc::clone(&cache), cache_enabled);
+    let github_namespace = github_releases_registry.cache_namespace();
+    let github_releases = CachedRegistry::with_namespace(
+        github_releases_registry,
+        Arc::clone(&cache),
+        cache_enabled,
+        github_namespace,
+    );
 
     let docker_registry = DockerRegistry::new();
     let docker = CachedRegistry::new(docker_registry, Arc::clone(&cache), cache_enabled);

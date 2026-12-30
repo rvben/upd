@@ -276,6 +276,15 @@ impl GitHubReleasesRegistry {
         )
     }
 
+    /// Repositories with the same name can publish different tags on each
+    /// API server. Keep the endpoint itself out of the on-disk cache.
+    pub fn cache_namespace(&self) -> String {
+        Sha256::digest(self.api_url.trim_end_matches('/').as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
     /// The GitHub API base URL the environment names, if any.
     ///
     /// `GITHUB_API_URL` mirrors `JSR_REGISTRY`/`NPM_REGISTRY`: the override

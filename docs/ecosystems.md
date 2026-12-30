@@ -258,12 +258,11 @@ shares it, so upd skips them and says so in the audit's warnings.
 Only `Dep` entries whose source is `.Git` with a `tag:` pin are updated:
 `Dep { name: "coag.campaign", source: .Git { url: "https://github.com/elcoosp/coag.git", tag: "v0.1.1", path: "campaign" } }`
 moves to the newest stable tag of the repository its URL names, resolved
-through the GitHub releases registry (the same client GitHub Actions,
-pre-commit and Mise entries use, so `GITHUB_TOKEN`, the `GITHUB_API_URL`
-override, the version cache and cooldown publish dates apply unchanged). Several deps on subfolders of one
-repository (`path:` differs, URL the same) move together: each is rewritten
-to that repository's newest tag.
+through the GitHub releases registry. The registry uses `GITHUB_TOKEN`
+and honors `GITHUB_API_URL` for all GitHub lookups, including Actions,
+pre-commit and Mise. Each API endpoint has a separate cache.
 
+Dependencies on different subfolders of one repository share its tags.
 upd writes the exact tag, including its prefix and all version segments.
 For example, when a repository publishes `v0.2.3`, both `0.1.0` and `v0.1`
 move to `v0.2.3`. A pre-release pin follows newer pre-releases.
