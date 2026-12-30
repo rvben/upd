@@ -5,6 +5,7 @@ pub mod annotation;
 pub mod annotation_tools;
 pub mod audit;
 pub mod cache;
+mod cargo_lock;
 pub mod cli;
 pub mod config;
 pub mod cooldown;

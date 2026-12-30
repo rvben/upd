@@ -10,6 +10,7 @@ use std::process::Command;
 
 use colored::Colorize;
 
+use crate::cargo_lock::undo_downgrades;
 use crate::lockgate::{
     GateReport, GateStatus, RefreshGate, ReleaseAgeGate, condense, native, run_query, uv,
 };
@@ -1051,6 +1052,33 @@ impl Invocation {
             })
         }
     }
+
+    /// Run the command beside `lock_path`. After a cargo run, crates it moved
+    /// to an older release without needing to are put back.
+    fn refresh(
+        &self,
+        lockfile_type: LockfileType,
+        lock_path: &Path,
+        leaving: &[String],
+        verbose: bool,
+    ) -> Result<(), ToolFailure> {
+        let before = match lockfile_type {
+            LockfileType::CargoLock => std::fs::read(lock_path).ok(),
+            _ => None,
+        };
+        self.run(lockfile_type, containing_dir(lock_path), verbose)?;
+        match before {
+            Some(before) => {
+                undo_downgrades(lock_path, &before, leaving, verbose).map_err(|message| {
+                    ToolFailure {
+                        detail: message.clone(),
+                        message,
+                    }
+                })
+            }
+            None => Ok(()),
+        }
+    }
 }
 
 /// Regenerate a single lockfile by running the appropriate package manager.
@@ -1066,6 +1094,9 @@ impl Invocation {
 /// returned [`GateReport`] says so, so the caller can read the result back
 /// against the cooldown. Under [`RefreshGate::Report`] the refresh runs
 /// without the cooldown and its report is [`GateStatus::Exempt`].
+///
+/// In a `Cargo.lock`, a crate the refresh moved to an older release of a
+/// dependency without needing to is put back on the release it had.
 pub fn regenerate_lockfile(
     manifest_path: &Path,
     lockfile_type: LockfileType,
@@ -1079,6 +1110,7 @@ pub fn regenerate_lockfile(
         lockfile_type,
         lock_path,
         changed,
+        &[],
         gate,
         verbose,
     )
@@ -1087,11 +1119,15 @@ pub fn regenerate_lockfile(
 /// Refresh the routed lockfile rather than assuming it is beside the manifest.
 /// Cargo runs at its workspace root while dependency specs are selected from
 /// the member whose declaration changed.
+///
+/// `leaving` names the crates whose locked release the refresh is there to get
+/// rid of, so it does not return for a crate that could still use it.
 pub(crate) fn regenerate_at_lockfile(
     manifest_path: &Path,
     lockfile_type: LockfileType,
     lock_path: PathBuf,
     changed: &[String],
+    leaving: &[String],
     gate: Option<RefreshGate>,
     verbose: bool,
 ) -> Relock {
@@ -1131,7 +1167,7 @@ pub(crate) fn regenerate_at_lockfile(
         Some(RefreshGate::Keep(gate)) => gate,
         Some(RefreshGate::Report(gate)) => {
             let before = std::fs::read(&lock_path).ok();
-            return match plain.run(lockfile_type, dir, verbose) {
+            return match plain.refresh(lockfile_type, &lock_path, leaving, verbose) {
                 Ok(()) => Relock {
                     outcome: RegenOutcome::Ok(lockfile_type),
                     gate: Some(GateReport {
@@ -1153,7 +1189,7 @@ pub(crate) fn regenerate_at_lockfile(
             };
         }
         None => {
-            let outcome = match plain.run(lockfile_type, dir, verbose) {
+            let outcome = match plain.refresh(lockfile_type, &lock_path, leaving, verbose) {
                 Ok(()) => RegenOutcome::Ok(lockfile_type),
                 Err(failure) => RegenOutcome::Failed {
                     lockfile: lockfile_type,
@@ -1174,6 +1210,7 @@ pub(crate) fn regenerate_at_lockfile(
         before: std::fs::read(&lock_path).ok(),
         snapshot: Snapshot::capture(std::slice::from_ref(&lock_path)),
         lock_path: lock_path.clone(),
+        leaving,
         plain,
         verbose,
     };
@@ -1189,6 +1226,7 @@ struct GatedRefresh<'a> {
     dir: &'a Path,
     gate: ReleaseAgeGate,
     lock_path: PathBuf,
+    leaving: &'a [String],
     before: Option<Vec<u8>>,
     snapshot: Snapshot,
     plain: Invocation,
@@ -1197,7 +1235,12 @@ struct GatedRefresh<'a> {
 
 impl GatedRefresh<'_> {
     fn run(&self, invocation: &Invocation) -> Result<(), ToolFailure> {
-        invocation.run(self.lockfile_type, self.dir, self.verbose)
+        invocation.refresh(
+            self.lockfile_type,
+            &self.lock_path,
+            self.leaving,
+            self.verbose,
+        )
     }
 
     /// The plain command with `extra_args` and `env` added.
@@ -1719,9 +1762,10 @@ fn cargo_precise_args(package: &str, locked: &str, precise: &str) -> Vec<String>
 /// Pin one transitive crate to an exact version with
 /// `cargo update -p {package}@{locked} --precise {precise}`, run in
 /// `lock_dir`. The `name@version` spec disambiguates duplicate versions of
-/// the same crate in the dependency graph. Returns the same [`RegenOutcome`]
-/// shape as [`regenerate_lockfile`] so callers report tool-missing and
-/// failure uniformly.
+/// the same crate in the dependency graph. Other crates the command moved to
+/// an older release without needing to are put back. Returns the same
+/// [`RegenOutcome`] shape as [`regenerate_lockfile`] so callers report
+/// tool-missing and failure uniformly.
 pub(crate) fn cargo_update_precise(
     lock_dir: &Path,
     package: &str,
@@ -1751,6 +1795,8 @@ pub(crate) fn cargo_update_precise(
         );
     }
 
+    let lock_path = lock_dir.join(lockfile.filename());
+    let before = std::fs::read(&lock_path).ok();
     let output = match tool_command("cargo")
         .args(&args)
         .current_dir(lock_dir)
@@ -1766,7 +1812,13 @@ pub(crate) fn cargo_update_precise(
     };
 
     if output.status.success() {
-        RegenOutcome::Ok(lockfile)
+        let undone = before.map_or(Ok(()), |before| {
+            undo_downgrades(&lock_path, &before, &[package.to_string()], verbose)
+        });
+        match undone {
+            Ok(()) => RegenOutcome::Ok(lockfile),
+            Err(message) => RegenOutcome::Failed { lockfile, message },
+        }
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
         RegenOutcome::Failed {
@@ -1808,6 +1860,10 @@ impl LockfileRegenResult {
 /// call so ecosystems that support targeted commands only touch the packages
 /// that actually changed.
 ///
+/// The refresh is there to get rid of the releases of `changed` that were
+/// locked, as for a security fix, so a `Cargo.lock` does not keep one of them
+/// for another crate that could still use it.
+///
 /// If no lockfiles are detected the caller is responsible for emitting the
 /// `note:` skip message; this function sets `no_lockfiles = true` to signal
 /// that.
@@ -1828,7 +1884,15 @@ pub fn regenerate_lockfiles(
 
     let mut result = LockfileRegenResult::default();
     for lockfile in lockfiles {
-        let relock = regenerate_lockfile(manifest_path, lockfile, changed, gate, verbose);
+        let relock = regenerate_at_lockfile(
+            manifest_path,
+            lockfile,
+            containing_dir(manifest_path).join(lockfile.filename()),
+            changed,
+            changed,
+            gate,
+            verbose,
+        );
         result.outcomes.push(relock.outcome);
         result.gates.extend(relock.gate);
     }

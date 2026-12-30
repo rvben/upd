@@ -8,7 +8,7 @@ use crate::fix::uv::write_uv_constraint_floor;
 use crate::fix::{FixKind, FixTarget, FloorWriteOutcome, NpmOverrideForm};
 use crate::lockfile::{
     LockfileType, RegenOutcome, RestoreFailure, Snapshot, cargo_update_precise, containing_dir,
-    detect_lockfiles, regenerate_at_lockfile, regenerate_lockfile, regenerate_lockfiles,
+    detect_lockfiles, regenerate_at_lockfile, regenerate_lockfiles,
 };
 use crate::lockgate::{GateReport, GateStatus, RefreshGate};
 use crate::lockscan::cargo::scan_cargo_lock;
@@ -665,6 +665,7 @@ fn apply_edit_group(
             LockfileType::CargoLock,
             lock.clone(),
             &changed,
+            &changed,
             gate,
             opts.verbose,
         );
@@ -695,8 +696,15 @@ fn apply_edit_group(
     } else {
         match lockfile.as_ref().and_then(|l| lockfile_type_for(l)) {
             Some(lockfile_type) => {
-                let relock =
-                    regenerate_lockfile(&path, lockfile_type, &changed, gate, opts.verbose);
+                let relock = regenerate_at_lockfile(
+                    &path,
+                    lockfile_type,
+                    containing_dir(&path).join(lockfile_type.filename()),
+                    &changed,
+                    &changed,
+                    gate,
+                    opts.verbose,
+                );
                 relock_gates.extend(relock.gate);
                 match relock.outcome {
                     RegenOutcome::Ok(_) => Ok(()),

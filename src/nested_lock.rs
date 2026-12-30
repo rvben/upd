@@ -19,6 +19,7 @@ use std::process::Command;
 
 use colored::Colorize;
 
+use crate::cargo_lock::undo_downgrades;
 use crate::lockfile::tool_available;
 use crate::lockgate::condense;
 
@@ -216,8 +217,14 @@ fn sync_one(nested: NestedCargoWorkspace, changed: &[String], verbose: bool) -> 
         );
     }
 
+    let before = std::fs::read(&nested.lockfile).ok();
     let status = match Command::new("cargo").args(&args).current_dir(dir).output() {
-        Ok(output) if output.status.success() => NestedSyncStatus::Synced,
+        Ok(output) if output.status.success() => {
+            let undone = before.map_or(Ok(()), |before| {
+                undo_downgrades(&nested.lockfile, &before, &[], verbose)
+            });
+            undone.map_or_else(NestedSyncStatus::Blocked, |()| NestedSyncStatus::Synced)
+        }
         Ok(output) => NestedSyncStatus::Blocked(condense(&String::from_utf8_lossy(&output.stderr))),
         Err(e) => NestedSyncStatus::Blocked(format!("could not run `cargo update`: {e}")),
     };

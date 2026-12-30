@@ -106,6 +106,16 @@ resolves the vulnerable one, there is no package to name and `upd` runs
 the whole manifest and keep every locked version the manifest still
 admits, the same scope as `uv lock`.
 
+`cargo update -p` prefers the releases that stay locked for other crates, so
+it can also move a crate `upd` did not touch to an older release of a
+dependency that crate accepts a range of, as in
+`windows-sys = ">=0.52, <0.62"`. `upd` compares `Cargo.lock` with what it was
+before the command, points such a crate back at the release line it had, and
+runs `cargo update --workspace` to have Cargo confirm the result. A move Cargo
+insists on stays. A release that a security fix replaces is never brought
+back. The same holds for the `cargo update --precise` runs behind cooldown
+holds and transitive fixes, and for a nested workspace's own `Cargo.lock`.
+
 Apart from one old bun release named below, `--lock` never installs or
 syncs anything. No `uv sync`, `poetry
 install`, `pip install`, `npm install` into `node_modules`, `bundle
