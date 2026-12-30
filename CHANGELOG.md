@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.2](https://github.com/rvben/upd/compare/v0.19.1...v0.19.2) - 2026-12-30
+
+### Added
+
+- **actions**: refresh existing actions.lock files with --lock ([5509065](https://github.com/rvben/upd/commit/5509065fa1ffb42d00e61490b40e46be11aaf75c))
+
+### Fixed
+
+- **cargo**: sync a nested workspace's lockfile within the cooldown ([068e610](https://github.com/rvben/upd/commit/068e61061d6ba872047f93bc64aef76675fc5df0))
+- **cargo**: keep unrelated crates at their release in a targeted refresh ([b81dac7](https://github.com/rvben/upd/commit/b81dac76c2274ee6bd5c29fd025a997dcada3dd2))
+
+### Performance
+
+- **update**: initialize only the required updaters and skip unused tool probes ([b09b1e6](https://github.com/rvben/upd/commit/b09b1e6aa1fee96ba54096affa41b80cf75a0d8e))
+
 ## [0.19.1](https://github.com/rvben/upd/compare/v0.19.0...v0.19.1) - 2026-12-30
 
 ### Added
