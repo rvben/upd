@@ -128,6 +128,44 @@ fn skip_trivia(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
+/// Read workspace membership with the same comment and string rules as
+/// package manifests. A partial member list cannot determine lock ownership.
+pub(crate) fn blood_workspace_members(text: &str) -> Result<Option<Vec<String>>> {
+    let bytes = text.as_bytes();
+    let mut i = skip_trivia(bytes, 0);
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            i = string_end(bytes, i);
+        } else if word_at(bytes, i, "members")
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            i = skip_trivia(bytes, i + "members".len());
+            anyhow::ensure!(bytes.get(i) == Some(&b':'), "expected ':' after members");
+            i = skip_trivia(bytes, i + 1);
+            anyhow::ensure!(bytes.get(i) == Some(&b'['), "expected a members list");
+            let mut members = Vec::new();
+            i += 1;
+            loop {
+                i = skip_trivia(bytes, i);
+                match bytes.get(i) {
+                    Some(b']') => return Ok(Some(members)),
+                    Some(b',') => i += 1,
+                    Some(b'"') => {
+                        let (member, range) = read_string(text, i);
+                        members.push(member);
+                        i = range.end + 1;
+                    }
+                    _ => anyhow::bail!("expected a member path or ']'"),
+                }
+            }
+        } else {
+            i += 1;
+        }
+        i = skip_trivia(bytes, i);
+    }
+    Ok(None)
+}
+
 /// The closing-brace index matching the `{` at `open`, counted outside
 /// strings and comments, or `None` when the braces never balance.
 fn matching_brace(bytes: &[u8], open: usize) -> Option<usize> {

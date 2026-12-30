@@ -596,76 +596,6 @@ pub fn deno_workspace_root(manifest: &Path) -> anyhow::Result<Option<PathBuf>> {
     Ok(None)
 }
 
-/// The `members: [ ... ]` string list of a `workspace.blood`, or `None`
-/// when the file declares no `members:` field. Blood's workspace syntax
-/// is the struct literal `Workspace { members: ["pkg/*", ...] }`; the
-/// list holds only strings, so a quote-aware scan of the bracketed block
-/// after the field name reads exactly what Blood reads.
-fn blood_workspace_members(text: &str) -> Option<Vec<String>> {
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => {
-                let mut j = i + 1;
-                while j < bytes.len() && bytes[j] != b'"' {
-                    if bytes[j] == b'\\' {
-                        j += 1;
-                    }
-                    j += 1;
-                }
-                i = j + 1;
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'/') => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'm' if text[i..].starts_with("members")
-                && bytes
-                    .get(i + 7)
-                    .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_') =>
-            {
-                let mut j = i + 7;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if bytes.get(j) != Some(&b':') {
-                    return None;
-                }
-                j += 1;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if bytes.get(j) != Some(&b'[') {
-                    return None;
-                }
-                let mut members = Vec::new();
-                j += 1;
-                while j < bytes.len() && bytes[j] != b']' {
-                    if bytes[j] == b'"' {
-                        let start = j + 1;
-                        let mut end = start;
-                        while end < bytes.len() && bytes[end] != b'"' {
-                            if bytes[end] == b'\\' {
-                                end += 1;
-                            }
-                            end += 1;
-                        }
-                        members.push(text[start..end].to_string());
-                        j = end + 1;
-                    } else {
-                        j += 1;
-                    }
-                }
-                return Some(members);
-            }
-            _ => i += 1,
-        }
-    }
-    None
-}
-
 /// The root `package.blood` (which may not exist) of the Blood workspace
 /// that declares this manifest's directory a member, or `None` when no
 /// ancestor does.
@@ -699,7 +629,9 @@ pub fn blood_workspace_root(manifest: &Path) -> anyhow::Result<Option<PathBuf>> 
         let candidate = root.join("workspace.blood");
         if candidate.try_exists()? {
             let text = std::fs::read_to_string(&candidate)?;
-            if let Some(members) = blood_workspace_members(&text) {
+            if let Some(members) = crate::updater::blood_workspace_members(&text)
+                .with_context(|| format!("Cannot read the members of {}", candidate.display()))?
+            {
                 let members = crate::lockscan::discover::workspace_globs(&members, "members")
                     .map_err(|_| anyhow!("Cannot read the `members` of {}", candidate.display()))?;
                 let relative = directory
@@ -3383,6 +3315,50 @@ mod blood_workspace_tests {
                 "{member}"
             );
         }
+    }
+
+    #[test]
+    fn incomplete_member_lists_cannot_select_a_lockfile() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write(
+            &root.join("workspace.blood"),
+            r#"Workspace { members: ["app" "#,
+        );
+        write(&root.join("app/package.blood"), MEMBER_PACKAGE);
+        let error = refreshed_lockfiles(&root.join("app/package.blood")).unwrap_err();
+        assert!(error.to_string().contains("workspace.blood"), "{error}");
+    }
+
+    #[test]
+    fn member_comments_neither_add_members_nor_end_the_list() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        write(
+            &root.join("workspace.blood"),
+            r#"Workspace {
+                members: [
+                    // "excluded"
+                    // ] closes the list
+                    "included"
+                ]
+            }"#,
+        );
+        write(&root.join("package.lock"), "Lock { deps: [] }\n");
+        for name in ["included", "excluded"] {
+            write(&root.join(name).join("package.blood"), MEMBER_PACKAGE);
+        }
+        assert_eq!(
+            refreshed_lockfiles(&root.join("excluded/package.blood")).unwrap(),
+            (None, vec![])
+        );
+        assert_eq!(
+            refreshed_lockfiles(&root.join("included/package.blood")).unwrap(),
+            (
+                Some(root.join("package.blood")),
+                vec![LockfileType::BloodLock]
+            )
+        );
     }
 
     #[test]

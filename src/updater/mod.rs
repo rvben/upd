@@ -23,6 +23,7 @@ pub use annotated::checksum::{
 pub use annotated::validate_annotations;
 pub use annotated::{AnnotatedUpdater, ParseWarnings, RegistrySet, selection_reaches_annotations};
 pub use blood::BloodUpdater;
+pub(crate) use blood::blood_workspace_members;
 pub use cargo_toml::CargoTomlUpdater;
 pub use csproj::CsprojUpdater;
 pub use deno::DenoUpdater;
