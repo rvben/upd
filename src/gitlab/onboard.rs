@@ -232,6 +232,8 @@ fn supported_lockfiles(files: &[String]) -> Vec<&str> {
                 }
             };
             match kind {
+                // The GitLab runner cannot validate Actions lockfile sources.
+                LockfileType::ActionsLock => false,
                 LockfileType::DenoLock => {
                     paths.contains(beside("deno.json").as_str())
                         || paths.contains(beside("deno.jsonc").as_str())

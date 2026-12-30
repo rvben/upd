@@ -76,6 +76,17 @@ to name, described below the table.
 | Ruby      | `Gemfile.lock`          | `bundle lock --update <changed> …`                               | the changed packages only                                |
 | .NET      | `packages.lock.json`    | `dotnet restore`                                                 | whole manifest; no targeted form                         |
 | Terraform | `.terraform.lock.hcl`   | `terraform providers lock`                                       | whole manifest; no targeted form                         |
+| GitHub Actions | `actions.lock` | `gh actions-lock --no-narrow --no-interactive` | all workflows in `.github/workflows`, once per repository |
+
+For GitHub Actions, install [github/gh-actions-lock](https://github.com/github/gh-actions-lock)
+with `gh extension install github/gh-actions-lock` and authenticate `gh`.
+When `upd --apply --lock` changes a workflow reference and
+`.github/workflows/actions.lock` already exists, `upd` runs the extension from
+the repository root. SHA pins stay pinned and partial tags keep their precision.
+The extension can update transitive entries across workflows. A failed
+refresh restores the workflows and lockfile together. Plain `--apply` leaves
+the lockfile alone. For automated pull requests, include
+`.github/workflows/actions.lock` in the workflow's `allowed-paths`.
 
 For uv, no check-only (`--check`, `--check-exists`, `--dry-run`), script
 (`--script`), upgrade (`--upgrade`, `--upgrade-package`, `--upgrade-group`), or

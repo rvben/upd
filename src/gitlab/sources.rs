@@ -158,6 +158,7 @@ fn format(kind: LockfileType) -> Option<Format> {
         | LockfileType::GoSum
         | LockfileType::GemfileLock
         | LockfileType::PackagesLockJson
+        | LockfileType::ActionsLock
         | LockfileType::TerraformLock => None,
     }
 }

@@ -949,6 +949,10 @@ fn collect_selected_changes_for_file(
     selected
 }
 
+fn is_native_edit(result: &UpdateResult, line: Option<usize>) -> bool {
+    !line.is_some_and(|n| result.annotation_sources.contains_key(&n))
+}
+
 fn file_has_manifest_changes(result: &UpdateResult) -> bool {
     !result.updated.is_empty()
         || !result.pinned.is_empty()
@@ -2914,6 +2918,12 @@ async fn run_update_with_github(
                 if !dry_run
                     && file_type != FileType::Annotated
                     && file_has_manifest_changes(&file_result)
+                    && (file_type != FileType::GithubActions
+                        || file_result
+                            .updated
+                            .iter()
+                            .chain(&file_result.pinned)
+                            .any(|entry| is_native_edit(&file_result, entry.3)))
                 {
                     updated_files.push(path.clone());
                 }
@@ -4636,7 +4646,12 @@ async fn run_interactive_update(
         }
 
         write_file_atomic(&scanned_file.path, &rewritten_content)?;
-        if scanned_file.file_type != FileType::Annotated {
+        if scanned_file.file_type != FileType::Annotated
+            && (scanned_file.file_type != FileType::GithubActions
+                || selected_changes
+                    .iter()
+                    .any(|change| is_native_edit(&scanned_file.result, change.line_num)))
+        {
             updated_files.push(scanned_file.path.clone());
         }
         applied_by_file.insert(

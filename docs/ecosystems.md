@@ -698,6 +698,8 @@ ecosystem with `nix = "7d"` under `[cooldown.ecosystem]`.
 - Checks SHA-pinned actions by default
 - Skips branch refs, local actions, and Docker references
 - Authenticates via `GITHUB_TOKEN` or `GH_TOKEN` for higher API rate limits
+- With `--apply --lock`, refreshes an existing `.github/workflows/actions.lock`
+  once after editing action references. See [lockfile commands](stability.md#commands-run-by---lock).
 
 SHA pinning, the safety rules around rewriting a commit pin, and the reusable
 pull-request workflow are covered in [GitHub Actions](github-actions.md).

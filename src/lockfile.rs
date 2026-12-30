@@ -83,11 +83,12 @@ pub enum LockfileType {
     GemfileLock,
     PackagesLockJson,
     TerraformLock,
+    ActionsLock,
 }
 
 impl LockfileType {
     /// Every lockfile format upd knows.
-    pub const ALL: [LockfileType; 15] = [
+    pub const ALL: [LockfileType; 16] = [
         LockfileType::PoetryLock,
         LockfileType::UvLock,
         LockfileType::PackageLockJson,
@@ -103,6 +104,7 @@ impl LockfileType {
         LockfileType::GemfileLock,
         LockfileType::PackagesLockJson,
         LockfileType::TerraformLock,
+        LockfileType::ActionsLock,
     ];
 
     /// The format whose lockfile is called `name`, a file name without
@@ -128,6 +130,7 @@ impl LockfileType {
             LockfileType::GoSum => "go.sum",
             LockfileType::GemfileLock => "Gemfile.lock",
             LockfileType::PackagesLockJson => "packages.lock.json",
+            LockfileType::ActionsLock => "actions.lock",
             LockfileType::TerraformLock => ".terraform.lock.hcl",
         }
     }
@@ -231,6 +234,14 @@ impl LockfileType {
                 }
             }
             LockfileType::PackagesLockJson => ("dotnet", vec!["restore".to_string()]),
+            LockfileType::ActionsLock => (
+                "gh",
+                vec![
+                    "actions-lock".into(),
+                    "--no-narrow".into(),
+                    "--no-interactive".into(),
+                ],
+            ),
             LockfileType::TerraformLock => (
                 "terraform",
                 vec!["providers".to_string(), "lock".to_string()],
@@ -254,6 +265,7 @@ impl LockfileType {
             LockfileType::GoSum => Lang::Go,
             LockfileType::GemfileLock => Lang::Ruby,
             LockfileType::PackagesLockJson => Lang::DotNet,
+            LockfileType::ActionsLock => Lang::Actions,
             LockfileType::TerraformLock => Lang::Terraform,
         }
     }
@@ -277,6 +289,7 @@ impl LockfileType {
             // canonical one but a central-management project may keep
             // versions in `Directory.Packages.props` or `Directory.Build.props`.
             LockfileType::PackagesLockJson => ".csproj",
+            LockfileType::ActionsLock => ".yml",
             LockfileType::TerraformLock => ".tf",
         }
     }
@@ -656,6 +669,13 @@ pub fn detect_lockfiles(manifest_path: &Path) -> Vec<LockfileType> {
     let dir = containing_dir(manifest_path);
     let mut lockfiles = Vec::new();
 
+    if crate::updater::FileType::detect(manifest_path)
+        == Some(crate::updater::FileType::GithubActions)
+        && dir.join("actions.lock").is_file()
+    {
+        lockfiles.push(LockfileType::ActionsLock);
+    }
+
     // Check for Python lockfiles (only if manifest is pyproject.toml)
     if manifest_path
         .file_name()
@@ -1027,10 +1047,20 @@ impl Invocation {
             );
         }
 
-        let output = tool_command(self.cmd)
+        let mut command = tool_command(self.cmd);
+        if lockfile_type == LockfileType::ActionsLock {
+            // Scope the extension to this workflow directory even in a nested
+            // checkout or when the caller exports a different repository root.
+            let root = containing_dir(containing_dir(dir));
+            command
+                .current_dir(root)
+                .env("GH_ACTIONS_LOCK_REPO_ROOT", ".");
+        } else {
+            command.current_dir(dir);
+        }
+        let output = command
             .args(&self.args)
             .envs(self.env.iter().map(|(key, value)| (key, value)))
-            .current_dir(dir)
             .output()
             .map_err(|e| ToolFailure {
                 message: format!("Failed to run `{}`: {e}", self.cmd),
@@ -1044,10 +1074,17 @@ impl Invocation {
         } else {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             Err(ToolFailure {
-                message: format!(
-                    "Failed to regenerate {}: {stderr}",
-                    lockfile_type.filename()
-                ),
+                message: if lockfile_type == LockfileType::ActionsLock {
+                    format!(
+                        "Failed to regenerate actions.lock with `gh actions-lock` ({}): {stderr}\nhint: check that github/gh-actions-lock is installed and gh is authenticated",
+                        output.status
+                    )
+                } else {
+                    format!(
+                        "Failed to regenerate {}: {stderr}",
+                        lockfile_type.filename()
+                    )
+                },
                 detail: stderr,
             })
         }
@@ -1989,7 +2026,8 @@ mod tests {
             | LockfileType::GoSum
             | LockfileType::GemfileLock
             | LockfileType::PackagesLockJson
-            | LockfileType::TerraformLock => 15,
+            | LockfileType::TerraformLock
+            | LockfileType::ActionsLock => 16,
         };
         let distinct: std::collections::HashSet<_> = LockfileType::ALL.into_iter().collect();
         assert_eq!(distinct.len(), listed(LockfileType::UvLock));

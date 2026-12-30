@@ -143,6 +143,7 @@ impl Source {
             | LockfileType::BloodLock
             | LockfileType::GoSum
             | LockfileType::PackagesLockJson
+            | LockfileType::ActionsLock
             | LockfileType::TerraformLock => None,
         }
     }
