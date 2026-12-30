@@ -262,10 +262,11 @@ through the GitHub releases registry (the same client GitHub Actions,
 pre-commit and Mise entries use, so `GITHUB_TOKEN`, the `GITHUB_API_URL`
 override, the version cache and cooldown publish dates apply unchanged). Several deps on subfolders of one
 repository (`path:` differs, URL the same) move together: each is rewritten
-to that repository's newest tag. The tag keeps the manifest's own spelling:
-a bare `0.1.1` stays bare, a `v0.1.1` keeps its `v`, and a short pin (`v0.1`)
-stays at its precision unless `--full-precision` is given. A tag pin that
-is itself a pre-release follows newer pre-releases.
+to that repository's newest tag.
+
+upd writes the exact tag, including its prefix and all version segments.
+For example, when a repository publishes `v0.2.3`, both `0.1.0` and `v0.1`
+move to `v0.2.3`. A pre-release pin follows newer pre-releases.
 
 Everything else in the manifest is left alone, and said so where it
 matters. `.Blood` sources fetch at the running compiler's own tag and

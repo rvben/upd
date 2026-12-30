@@ -416,14 +416,6 @@ fn github_repo(url: &str) -> Option<String> {
     (valid(owner) && valid(repo)).then(|| format!("{owner}/{repo}"))
 }
 
-/// The tag string to write for `latest` in place of `current`: the
-/// release's own precision (unless `--full-precision`), in the `v`-prefix
-/// form the manifest already writes.
-fn shape_version(current: &str, latest: &str, full_precision: bool) -> String {
-    let shaped = written_version(FileType::PackageBlood, current, latest, full_precision);
-    crate::annotation::reapply_v_prefix(current, &shaped)
-}
-
 impl BloodUpdater {
     pub fn new() -> Self {
         Self
@@ -681,7 +673,12 @@ impl Updater for BloodUpdater {
                 }
             };
 
-            let new_version = shape_version(current, &latest, options.full_precision);
+            let new_version = written_version(
+                FileType::PackageBlood,
+                current,
+                &latest,
+                options.full_precision,
+            );
             if new_version == *current {
                 result.unchanged += 1;
                 continue;
@@ -926,36 +923,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_precision_and_v_prefix_of_the_manifest_are_kept() {
-        // A short pin stays short, and a bare pin does not gain a `v`
-        // the repository's tags happen to carry.
-        let (result, after, _dir) = update_with(
-            &one_git_dep("v0.1"),
-            MockRegistry::new("github-releases").with_version("example/lib", "v0.2.3"),
-            UpdateOptions::new(false, false),
-        )
-        .await;
-        assert_eq!(result.updated[0].2, "v0.2");
-        assert!(after.contains("tag: \"v0.2\""), "{after}");
-
-        let (result, _, _dir) = update_with(
-            &one_git_dep("v0.1"),
-            MockRegistry::new("github-releases").with_version("example/lib", "v0.2.3"),
-            UpdateOptions::new(false, true),
-        )
-        .await;
-        assert_eq!(
-            result.updated[0].2, "v0.2.3",
-            "--full-precision writes the whole tag"
-        );
-
-        let (result, _, _dir) = update_with(
-            &one_git_dep("0.1.0"),
-            MockRegistry::new("github-releases").with_version("example/lib", "v0.2.0"),
-            UpdateOptions::new(false, false),
-        )
-        .await;
-        assert_eq!(result.updated[0].2, "0.2.0", "a bare pin stays bare");
+    async fn writes_the_exact_resolved_tag() {
+        for (current, latest) in [
+            ("v0.1", "v0.2.3"),
+            ("0.1.0", "v0.2.0"),
+            ("v0.1.0", "0.2.0"),
+            ("v0.1", "v0.1.1"),
+        ] {
+            for full_precision in [false, true] {
+                let (result, after, _dir) = update_with(
+                    &one_git_dep(current),
+                    MockRegistry::new("github-releases").with_version("example/lib", latest),
+                    UpdateOptions::new(false, full_precision),
+                )
+                .await;
+                assert_eq!(after, one_git_dep(latest), "{current} to {latest}");
+                assert_eq!(result.updated[0].2, latest);
+            }
+        }
     }
 
     #[tokio::test]
@@ -1055,7 +1040,7 @@ mod tests {
         // The registry knows nothing about example/lib: if the updater
         // asked, this would be an error instead of a pin.
         let config = Arc::new(
-            UpdConfig::parse_with_warnings("[pin]\nlib = \"v0.3.0\"\n", "fixture")
+            UpdConfig::parse_with_warnings("[pin]\nlib = \"0.3.0\"\n", "fixture")
                 .unwrap()
                 .0,
         );
@@ -1071,12 +1056,12 @@ mod tests {
             vec![(
                 "lib".to_string(),
                 "v0.1.0".to_string(),
-                "v0.3.0".to_string(),
+                "0.3.0".to_string(),
                 Some(4)
             )]
         );
         assert!(result.errors.is_empty(), "{:?}", result.errors);
-        assert!(after.contains("tag: \"v0.3.0\""), "{after}");
+        assert_eq!(after, one_git_dep("0.3.0"));
     }
 
     #[tokio::test]

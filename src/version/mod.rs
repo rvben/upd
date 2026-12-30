@@ -46,6 +46,8 @@ pub fn written_version(
         // One rule for both Cargo writers; see `match_cargo_precision`.
         (FileType::CargoToml, true) => without_build_metadata(new_version).to_string(),
         (FileType::CargoToml, false) => match_cargo_precision(original, new_version),
+        // A Blood tag is a literal Git ref, including its prefix and every segment.
+        (FileType::PackageBlood, _) => new_version.to_string(),
         // Gradle versions are written whole, by a writer that takes the target
         // before any precision matching.
         (FileType::GradleCatalog | FileType::GradleScript | FileType::GradleWrapper, _) => {
