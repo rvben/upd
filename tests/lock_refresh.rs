@@ -938,6 +938,81 @@ async fn bun_refreshes_the_binary_lockfile_without_installing() {
     assert_eq!(invocations, "install --lockfile-only\n");
 }
 
+/// Exercise the real CLI with only the fixture tools on PATH. An npm refresh
+/// needs one install and no GitHub credentials or version-dependent flags.
+#[tokio::test]
+async fn npm_refresh_starts_only_the_lockfile_command() {
+    let server = wiremock::MockServer::start().await;
+    mount_npm_latest(&server, "left-pad", "1.3.0").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path();
+    let bin = project.join("bin");
+    fs::create_dir(&bin).unwrap();
+    write_fake_tool(&bin, "gh", "#!/bin/sh\necho gh >> calls\nexit 1\n");
+    write_fake_tool(
+        &bin,
+        "npm",
+        &format!("#!/bin/sh\necho npm \"$@\" >> calls\n{NPM_WRITING}"),
+    );
+    let manifest = project.join("package.json");
+    let lock = project.join("package-lock.json");
+    fs::write(&manifest, r#"{"dependencies":{"left-pad":"1.0.0"}}"#).unwrap();
+    fs::write(&lock, r#"{"lockfileVersion":3,"packages":{}}"#).unwrap();
+    let output = Command::new(upd_bin())
+        .current_dir(project)
+        .env("NPM_REGISTRY", server.uri())
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .env("PATH", &bin)
+        .args(["--no-cache", "--apply", "--lock", "package.json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(fs::read_to_string(manifest).unwrap().contains("1.3.0"));
+    assert_eq!(fs::read_to_string(lock).unwrap(), "regenerated\n");
+    assert_eq!(
+        fs::read_to_string(project.join("calls")).unwrap(),
+        "npm install --package-lock-only --ignore-scripts\n"
+    );
+}
+
+#[tokio::test]
+async fn missing_npm_reports_the_tool_and_restores_the_manifest() {
+    let server = wiremock::MockServer::start().await;
+    mount_npm_latest(&server, "left-pad", "1.3.0").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path();
+    let manifest = project.join("package.json");
+    let original = r#"{"dependencies":{"left-pad":"1.0.0"}}"#;
+    fs::write(&manifest, original).unwrap();
+    fs::write(
+        project.join("package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{}}"#,
+    )
+    .unwrap();
+    let (stdout, stderr, code) = run_with_env(
+        &[
+            "--no-cache",
+            "--apply",
+            "--lock",
+            "--format",
+            "text",
+            "package.json",
+        ],
+        project,
+        &[
+            ("NPM_REGISTRY", &server.uri()),
+            ("PATH", project.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(code, 2, "{stdout} {stderr}");
+    assert!(
+        stderr.contains("npm not found on PATH"),
+        "{stdout} {stderr}"
+    );
+    assert_eq!(fs::read_to_string(manifest).unwrap(), original);
+}
+
 /// An `npm` whose refresh succeeds and leaves a recognisable lockfile behind.
 const NPM_WRITING: &str = "#!/bin/sh
 case \"$1\" in

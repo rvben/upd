@@ -1016,6 +1016,8 @@ struct Invocation {
 
 /// Why an [`Invocation`] failed.
 struct ToolFailure {
+    /// The command could not start because the tool was absent.
+    missing: bool,
     /// The error entry for the refresh.
     message: String,
     /// What the tool itself said.
@@ -1063,6 +1065,7 @@ impl Invocation {
             .envs(self.env.iter().map(|(key, value)| (key, value)))
             .output()
             .map_err(|e| ToolFailure {
+                missing: e.kind() == io::ErrorKind::NotFound,
                 message: format!("Failed to run `{}`: {e}", self.cmd),
                 detail: e.to_string(),
             })?;
@@ -1074,6 +1077,7 @@ impl Invocation {
         } else {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             Err(ToolFailure {
+                missing: false,
                 message: if lockfile_type == LockfileType::ActionsLock {
                     format!(
                         "Failed to regenerate actions.lock with `gh actions-lock` ({}): {stderr}\nhint: check that github/gh-actions-lock is installed and gh is authenticated",
@@ -1108,6 +1112,7 @@ impl Invocation {
             Some(before) => {
                 undo_downgrades(lock_path, &before, leaving, verbose).map_err(|message| {
                     ToolFailure {
+                        missing: false,
                         detail: message.clone(),
                         message,
                     }
@@ -1169,18 +1174,25 @@ pub(crate) fn regenerate_at_lockfile(
     verbose: bool,
 ) -> Relock {
     let dir = containing_dir(&lock_path);
-    let (tool, _) = lockfile_type.command(&[]);
-    let version = match probe_in(tool, Some(dir)) {
-        ToolProbe::Missing => {
-            return Relock {
-                outcome: RegenOutcome::ToolMissing {
-                    lockfile: lockfile_type,
-                    tool,
-                },
-                gate: None,
-            };
+    // A plain refresh detects a missing tool when it starts the command.
+    // Poetry needs its version to select flags. Gated refreshes can also
+    // query configuration or select a strategy before running the command.
+    let version = if gate.is_some() || lockfile_type == LockfileType::PoetryLock {
+        let (tool, _) = lockfile_type.command(&[]);
+        match probe_in(tool, Some(dir)) {
+            ToolProbe::Missing => {
+                return Relock {
+                    outcome: RegenOutcome::ToolMissing {
+                        lockfile: lockfile_type,
+                        tool,
+                    },
+                    gate: None,
+                };
+            }
+            ToolProbe::Present { version } => version,
         }
-        ToolProbe::Present { version } => version,
+    } else {
+        None
     };
     let (cmd, args) = match lockfile_type {
         LockfileType::CargoLock => {
@@ -1228,6 +1240,10 @@ pub(crate) fn regenerate_at_lockfile(
         None => {
             let outcome = match plain.refresh(lockfile_type, &lock_path, leaving, verbose) {
                 Ok(()) => RegenOutcome::Ok(lockfile_type),
+                Err(failure) if failure.missing => RegenOutcome::ToolMissing {
+                    lockfile: lockfile_type,
+                    tool: cmd,
+                },
                 Err(failure) => RegenOutcome::Failed {
                     lockfile: lockfile_type,
                     message: failure.message,

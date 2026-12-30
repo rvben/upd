@@ -9,7 +9,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use upd::align::{PackageAlignment, PackageOccurrence, find_alignments, scan_packages};
 use upd::annotation::{self, AnnotationSource};
 use upd::audit::cache::AuditCache;
@@ -2546,113 +2546,101 @@ async fn run_update_with_github(
     let cache = Cache::new_shared();
     let cache_enabled = !cli.no_cache;
 
-    // Create PyPI registry with optional credentials and extra index URLs
-    let pypi_registry = pypi_registry(cli.verbose);
-
-    let pypi_cache_namespace = pypi_registry.cache_namespace();
-    let pypi = CachedRegistry::with_namespace(
-        pypi_registry,
-        Arc::clone(&cache),
-        cache_enabled,
-        pypi_cache_namespace,
-    );
-
-    // Create npm registry with optional credentials
-    let npm_registry = npm_registry(cli.verbose);
-
-    let npm = CachedRegistry::new(npm_registry, Arc::clone(&cache), cache_enabled);
-
-    // Create Cargo registry with optional credentials
-    let crates_io_registry =
-        crates_io_registry(cli.verbose && files.iter().any(|(_, ft)| *ft == FileType::CargoToml));
-
-    let crates_io = CachedRegistry::new(crates_io_registry, Arc::clone(&cache), cache_enabled);
-
-    // Create Go proxy registry with optional credentials
-    let go_proxy_registry = {
+    // File jobs share these for the duration of a scan. Construct each on first
+    // use so a single-format scan skips unrelated credentials and regexes.
+    let pypi = LazyLock::new(|| {
+        let registry = pypi_registry(cli.verbose);
+        let namespace = registry.cache_namespace();
+        Arc::new(CachedRegistry::with_namespace(
+            registry,
+            Arc::clone(&cache),
+            cache_enabled,
+            namespace,
+        ))
+    });
+    let npm = LazyLock::new(|| {
+        Arc::new(CachedRegistry::new(
+            npm_registry(cli.verbose),
+            Arc::clone(&cache),
+            cache_enabled,
+        ))
+    });
+    let announce_cargo = cli.verbose && files.iter().any(|(_, ft)| *ft == FileType::CargoToml);
+    let crates_io = LazyLock::new(|| {
+        Arc::new(CachedRegistry::new(
+            crates_io_registry(announce_cargo),
+            Arc::clone(&cache),
+            cache_enabled,
+        ))
+    });
+    let go_proxy = LazyLock::new(|| {
         let proxy_url = GoProxyRegistry::detect_proxy_url()
             .unwrap_or_else(|| "https://proxy.golang.org".to_string());
         let credentials = GoProxyRegistry::detect_credentials(&proxy_url);
         if cli.verbose && credentials.is_some() {
             eprintln!("{}", "Using authenticated Go proxy access".cyan());
         }
-        GoProxyRegistry::with_proxy_url_and_credentials(proxy_url, credentials)
-    };
+        let registry = GoProxyRegistry::with_proxy_url_and_credentials(proxy_url, credentials);
+        Arc::new(CachedRegistry::new(
+            registry,
+            Arc::clone(&cache),
+            cache_enabled,
+        ))
+    });
+    let rubygems = LazyLock::new(|| {
+        Arc::new(CachedRegistry::new(
+            RubyGemsRegistry::new(),
+            Arc::clone(&cache),
+            cache_enabled,
+        ))
+    });
+    let terraform = LazyLock::new(|| {
+        CachedRegistry::new(TerraformRegistry::new(), Arc::clone(&cache), cache_enabled)
+    });
+    let gradle = LazyLock::new(|| {
+        CachedRegistry::new(GradleRegistry::new(), Arc::clone(&cache), cache_enabled)
+    });
+    let nuget = LazyLock::new(|| {
+        Arc::new(CachedRegistry::new(
+            NuGetRegistry::new(),
+            Arc::clone(&cache),
+            cache_enabled,
+        ))
+    });
+    let github_releases = LazyLock::new(|| {
+        let registry = github_registry();
+        if cli.verbose && GitHubReleasesRegistry::detect_token().is_some() {
+            eprintln!("{}", "Using authenticated GitHub access".cyan());
+        }
+        let namespace = registry.cache_namespace();
+        Arc::new(CachedRegistry::with_namespace(
+            registry,
+            Arc::clone(&cache),
+            cache_enabled,
+            namespace,
+        ))
+    });
+    let docker = LazyLock::new(|| {
+        Arc::new(CachedRegistry::new(
+            DockerRegistry::new(),
+            Arc::clone(&cache),
+            cache_enabled,
+        ))
+    });
 
-    let go_proxy = CachedRegistry::new(go_proxy_registry, Arc::clone(&cache), cache_enabled);
+    let requirements_updater = LazyLock::new(RequirementsUpdater::new);
+    let pyproject_updater = LazyLock::new(PyProjectUpdater::new);
+    let go_mod_updater = LazyLock::new(GoModUpdater::new);
+    let github_actions_updater = LazyLock::new(GithubActionsUpdater::new);
+    let gemfile_updater = LazyLock::new(GemfileUpdater::new);
+    let terraform_updater = LazyLock::new(TerraformUpdater::new);
+    let csproj_updater = LazyLock::new(CsprojUpdater::new);
+    let docker_updater = LazyLock::new(|| DockerUpdater::new().with_verbose(cli.verbose));
+    let deno_updater = LazyLock::new(|| {
+        let jsr = CachedRegistry::new(JsrRegistry::new(), Arc::clone(&cache), cache_enabled);
+        DenoUpdater::new(Arc::new(jsr))
+    });
 
-    // Create RubyGems registry
-    let rubygems_registry = RubyGemsRegistry::new();
-    let rubygems = CachedRegistry::new(rubygems_registry, Arc::clone(&cache), cache_enabled);
-
-    // Create Terraform registry
-    let terraform_registry = TerraformRegistry::new();
-    let terraform = CachedRegistry::new(terraform_registry, Arc::clone(&cache), cache_enabled);
-
-    // Gradle libraries and plugin markers use distinct Maven repositories.
-    let gradle = Arc::new(CachedRegistry::new(
-        GradleRegistry::new(),
-        Arc::clone(&cache),
-        cache_enabled,
-    ));
-    // Create NuGet registry
-    let nuget_registry = NuGetRegistry::new();
-    let nuget = CachedRegistry::new(nuget_registry, Arc::clone(&cache), cache_enabled);
-
-    // Create GitHub releases registry with optional token
-    let github_releases_registry = github_registry();
-    if cli.verbose && GitHubReleasesRegistry::detect_token().is_some() {
-        eprintln!("{}", "Using authenticated GitHub access".cyan());
-    }
-    let github_namespace = github_releases_registry.cache_namespace();
-    let github_releases = CachedRegistry::with_namespace(
-        github_releases_registry,
-        Arc::clone(&cache),
-        cache_enabled,
-        github_namespace,
-    );
-
-    let docker_registry = DockerRegistry::new();
-    let docker = CachedRegistry::new(docker_registry, Arc::clone(&cache), cache_enabled);
-
-    // JSR answers for the `jsr:` specifiers a deno.json import map carries;
-    // `npm:` ones go through the npm registry built above.
-    let jsr = Arc::new(CachedRegistry::new(
-        JsrRegistry::new(),
-        Arc::clone(&cache),
-        cache_enabled,
-    ));
-
-    // Create updaters wrapped in Arc for parallel processing
-    let requirements_updater = Arc::new(RequirementsUpdater::new());
-    let pyproject_updater = Arc::new(PyProjectUpdater::new());
-    let package_json_updater = Arc::new(PackageJsonUpdater::new());
-    let cargo_toml_updater = Arc::new(CargoTomlUpdater::new());
-    let go_mod_updater = Arc::new(GoModUpdater::new());
-    let github_actions_updater = Arc::new(GithubActionsUpdater::new());
-    let gemfile_updater = Arc::new(GemfileUpdater::new());
-    let terraform_updater = Arc::new(TerraformUpdater::new());
-    let csproj_updater = Arc::new(CsprojUpdater::new());
-    let docker_updater = Arc::new(DockerUpdater::new().with_verbose(cli.verbose));
-    let deno_updater = Arc::new(DenoUpdater::new(
-        Arc::clone(&jsr) as Arc<dyn upd::registry::Registry>
-    ));
-    let blood_updater = Arc::new(BloodUpdater::new());
-
-    // Wrap registries in Arc for parallel processing
-    let pypi = Arc::new(pypi);
-    let npm = Arc::new(npm);
-    let crates_io = Arc::new(crates_io);
-    let go_proxy = Arc::new(go_proxy);
-    let rubygems = Arc::new(rubygems);
-    let terraform = Arc::new(terraform);
-    let nuget = Arc::new(nuget);
-    let github_releases = Arc::new(github_releases);
-    let docker = Arc::new(docker);
-
-    // Built last: they hold the cached registries, so they cannot exist before
-    // them. Terraform is absent because no v1 annotation source names it, and a
-    // mise entry cannot name it either.
     let registry_set = || {
         RegistrySet::resolving(
             &pypi,
@@ -2665,9 +2653,87 @@ async fn run_update_with_github(
             &docker,
         )
     };
-    let annotated_updater = Arc::new(AnnotatedUpdater::new(registry_set()));
-    let mise_updater = Arc::new(MiseUpdater::new(registry_set()));
-    let pre_commit_updater = Arc::new(PreCommitUpdater::with_registries(registry_set()));
+    let annotated_updater = LazyLock::new(|| AnnotatedUpdater::new(registry_set()));
+    let mise_updater = LazyLock::new(|| MiseUpdater::new(registry_set()));
+    let pre_commit_updater = LazyLock::new(|| PreCommitUpdater::with_registries(registry_set()));
+    let update_file =
+        async |path: &Path, file_type: FileType, options: UpdateOptions| match file_type {
+            FileType::Requirements => {
+                requirements_updater
+                    .update(path, pypi.as_ref(), options)
+                    .await
+            }
+            FileType::PyProject => pyproject_updater.update(path, pypi.as_ref(), options).await,
+            FileType::PackageJson => {
+                PackageJsonUpdater::new()
+                    .update(path, npm.as_ref(), options)
+                    .await
+            }
+            FileType::DenoJson => deno_updater.update(path, npm.as_ref(), options).await,
+            FileType::PackageBlood => {
+                BloodUpdater::new()
+                    .update(path, github_releases.as_ref(), options)
+                    .await
+            }
+            FileType::CargoToml => {
+                CargoTomlUpdater::new()
+                    .update(path, crates_io.as_ref(), options)
+                    .await
+            }
+            FileType::GoMod => {
+                go_mod_updater
+                    .update(path, go_proxy.as_ref(), options)
+                    .await
+            }
+            FileType::Gemfile => {
+                gemfile_updater
+                    .update(path, rubygems.as_ref(), options)
+                    .await
+            }
+            FileType::GithubActions => {
+                update_with_annotations(
+                    &*github_actions_updater,
+                    &annotated_updater,
+                    path,
+                    github_releases.as_ref(),
+                    options,
+                )
+                .await
+            }
+            FileType::PreCommitConfig => {
+                pre_commit_updater
+                    .update(path, github_releases.as_ref(), options)
+                    .await
+            }
+            FileType::MiseToml | FileType::ToolVersions => {
+                mise_updater
+                    .update(path, github_releases.as_ref(), options)
+                    .await
+            }
+            FileType::GradleCatalog | FileType::GradleScript | FileType::GradleWrapper => {
+                GradleUpdater::new().update(path, &*gradle, options).await
+            }
+            FileType::Csproj => csproj_updater.update(path, nuget.as_ref(), options).await,
+            FileType::TerraformTf => terraform_updater.update(path, &*terraform, options).await,
+            FileType::Dockerfile => {
+                update_with_annotations(
+                    &*docker_updater,
+                    &annotated_updater,
+                    path,
+                    docker.as_ref(),
+                    options,
+                )
+                .await
+            }
+            FileType::DockerCompose => docker_updater.update(path, docker.as_ref(), options).await,
+            FileType::FlakeLock => {
+                FlakeLockUpdater::new()
+                    .update(path, github_releases.as_ref(), options)
+                    .await
+            }
+            FileType::Annotated => annotated_updater.update(path, pypi.as_ref(), options).await,
+        };
+    let for_lock_check = || lock_registries(&pypi, &npm, &crates_io, &rubygems);
 
     // Interactive mode: first discover updates, then prompt, then apply approved ones
     if cli.interactive {
@@ -2678,31 +2744,9 @@ async fn run_update_with_github(
             &paths,
             &file_configs,
             filter,
-            &pypi,
-            &npm,
-            &crates_io,
-            &go_proxy,
-            &rubygems,
-            &terraform,
-            &nuget,
-            &gradle,
-            &github_releases,
-            &docker,
-            &requirements_updater,
-            &pyproject_updater,
-            &package_json_updater,
-            &cargo_toml_updater,
-            &go_mod_updater,
-            &gemfile_updater,
-            &github_actions_updater,
-            &pre_commit_updater,
-            &mise_updater,
-            &terraform_updater,
-            &csproj_updater,
-            &docker_updater,
-            &deno_updater,
-            &blood_updater,
-            &annotated_updater,
+            &update_file,
+            || &*gradle,
+            for_lock_check,
             &cache,
             cache_enabled,
             &file_cooldowns,
@@ -2765,138 +2809,9 @@ async fn run_update_with_github(
     let concurrency_limit = 8; // Process up to 8 files concurrently
 
     let results: Vec<(PathBuf, FileType, Result<UpdateResult, String>)> = stream::iter(file_jobs)
-        .map(|(path, file_type, update_options)| {
-            let pypi = Arc::clone(&pypi);
-            let npm = Arc::clone(&npm);
-            let crates_io = Arc::clone(&crates_io);
-            let go_proxy = Arc::clone(&go_proxy);
-            let rubygems = Arc::clone(&rubygems);
-            let terraform = Arc::clone(&terraform);
-            let nuget = Arc::clone(&nuget);
-            let github_releases = Arc::clone(&github_releases);
-            let docker = Arc::clone(&docker);
-            let requirements_updater = Arc::clone(&requirements_updater);
-            let pyproject_updater = Arc::clone(&pyproject_updater);
-            let package_json_updater = Arc::clone(&package_json_updater);
-            let cargo_toml_updater = Arc::clone(&cargo_toml_updater);
-            let go_mod_updater = Arc::clone(&go_mod_updater);
-            let gemfile_updater = Arc::clone(&gemfile_updater);
-            let github_actions_updater = Arc::clone(&github_actions_updater);
-            let pre_commit_updater = Arc::clone(&pre_commit_updater);
-            let mise_updater = Arc::clone(&mise_updater);
-            let gradle = Arc::clone(&gradle);
-            let csproj_updater = Arc::clone(&csproj_updater);
-            let terraform_updater = Arc::clone(&terraform_updater);
-            let docker_updater = Arc::clone(&docker_updater);
-            let deno_updater = Arc::clone(&deno_updater);
-            let blood_updater = Arc::clone(&blood_updater);
-            let annotated_updater = Arc::clone(&annotated_updater);
-
-            async move {
-                let result = match file_type {
-                    FileType::Requirements => {
-                        requirements_updater
-                            .update(&path, pypi.as_ref(), update_options.clone())
-                            .await
-                    }
-                    FileType::PyProject => {
-                        pyproject_updater
-                            .update(&path, pypi.as_ref(), update_options.clone())
-                            .await
-                    }
-                    FileType::PackageJson => {
-                        package_json_updater
-                            .update(&path, npm.as_ref(), update_options.clone())
-                            .await
-                    }
-                    FileType::DenoJson => {
-                        deno_updater
-                            .update(&path, npm.as_ref(), update_options.clone())
-                            .await
-                    }
-                    FileType::PackageBlood => {
-                        blood_updater
-                            .update(&path, github_releases.as_ref(), update_options.clone())
-                            .await
-                    }
-                    FileType::CargoToml => {
-                        cargo_toml_updater
-                            .update(&path, crates_io.as_ref(), update_options.clone())
-                            .await
-                    }
-                    FileType::GoMod => {
-                        go_mod_updater
-                            .update(&path, go_proxy.as_ref(), update_options.clone())
-                            .await
-                    }
-                    FileType::Gemfile => {
-                        gemfile_updater
-                            .update(&path, rubygems.as_ref(), update_options.clone())
-                            .await
-                    }
-                    FileType::GithubActions => {
-                        update_with_annotations(
-                            github_actions_updater.as_ref(),
-                            annotated_updater.as_ref(),
-                            &path,
-                            github_releases.as_ref(),
-                            update_options.clone(),
-                        )
-                        .await
-                    }
-                    FileType::PreCommitConfig => {
-                        pre_commit_updater
-                            .update(&path, github_releases.as_ref(), update_options.clone())
-                            .await
-                    }
-                    FileType::MiseToml | FileType::ToolVersions => {
-                        mise_updater
-                            .update(&path, github_releases.as_ref(), update_options.clone())
-                            .await
-                    }
-                    FileType::GradleCatalog | FileType::GradleScript | FileType::GradleWrapper => {
-                        GradleUpdater::new()
-                            .update(&path, gradle.as_ref(), update_options.clone())
-                            .await
-                    }
-                    FileType::Csproj => {
-                        csproj_updater
-                            .update(&path, nuget.as_ref(), update_options.clone())
-                            .await
-                    }
-                    FileType::TerraformTf => {
-                        terraform_updater
-                            .update(&path, terraform.as_ref(), update_options.clone())
-                            .await
-                    }
-                    FileType::Dockerfile => {
-                        update_with_annotations(
-                            docker_updater.as_ref(),
-                            annotated_updater.as_ref(),
-                            &path,
-                            docker.as_ref(),
-                            update_options.clone(),
-                        )
-                        .await
-                    }
-                    FileType::DockerCompose => {
-                        docker_updater
-                            .update(&path, docker.as_ref(), update_options.clone())
-                            .await
-                    }
-                    FileType::FlakeLock => {
-                        FlakeLockUpdater::new()
-                            .update(&path, github_releases.as_ref(), update_options.clone())
-                            .await
-                    }
-                    FileType::Annotated => {
-                        annotated_updater
-                            .update(&path, pypi.as_ref(), update_options.clone())
-                            .await
-                    }
-                };
-                (path, file_type, result.map_err(|e| e.to_string()))
-            }
+        .map(async |(path, file_type, options)| {
+            let result = update_file(&path, file_type, options).await;
+            (path, file_type, result.map_err(|e| e.to_string()))
         })
         .buffer_unordered(concurrency_limit)
         .collect()
@@ -3654,7 +3569,7 @@ async fn run_update_with_github(
         LockCooldownCheck::default()
     } else {
         keep_configured_pins(&mut lock_gates, cli, &file_configs)?;
-        let registries = lock_registries(&pypi, &npm, &crates_io, &rubygems);
+        let registries = for_lock_check();
         check_refreshed_lockfiles(lock_gates, registries, verbose && text_mode).await
     };
     if text_mode {
@@ -4096,38 +4011,16 @@ fn emit_update_json(input: UpdateReportInput<'_>, bounded: &BoundedOutputParams<
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_interactive_update(
+async fn run_interactive_update<'a>(
     cli: &Cli,
     package_filter: &PackageFilter,
     files: &[(std::path::PathBuf, FileType)],
     paths: &[PathBuf],
     file_configs: &HashMap<PathBuf, Option<Arc<UpdConfig>>>,
     filter: UpdateFilter,
-    pypi: &Arc<CachedRegistry<MultiPyPiRegistry>>,
-    npm: &Arc<CachedRegistry<NpmRegistry>>,
-    crates_io: &Arc<CachedRegistry<CratesIoRegistry>>,
-    go_proxy: &Arc<CachedRegistry<GoProxyRegistry>>,
-    rubygems: &Arc<CachedRegistry<RubyGemsRegistry>>,
-    terraform: &Arc<CachedRegistry<TerraformRegistry>>,
-    nuget: &Arc<CachedRegistry<NuGetRegistry>>,
-    gradle: &Arc<CachedRegistry<GradleRegistry>>,
-    github_releases: &Arc<CachedRegistry<GitHubReleasesRegistry>>,
-    docker: &Arc<CachedRegistry<DockerRegistry>>,
-    requirements_updater: &Arc<RequirementsUpdater>,
-    pyproject_updater: &Arc<PyProjectUpdater>,
-    package_json_updater: &Arc<PackageJsonUpdater>,
-    cargo_toml_updater: &Arc<CargoTomlUpdater>,
-    go_mod_updater: &Arc<GoModUpdater>,
-    gemfile_updater: &Arc<GemfileUpdater>,
-    github_actions_updater: &Arc<GithubActionsUpdater>,
-    pre_commit_updater: &Arc<PreCommitUpdater>,
-    mise_updater: &Arc<MiseUpdater>,
-    terraform_updater: &Arc<TerraformUpdater>,
-    csproj_updater: &Arc<CsprojUpdater>,
-    docker_updater: &Arc<DockerUpdater>,
-    deno_updater: &Arc<DenoUpdater>,
-    blood_updater: &Arc<BloodUpdater>,
-    annotated_updater: &Arc<AnnotatedUpdater>,
+    update_file: impl AsyncFn(&Path, FileType, UpdateOptions) -> Result<UpdateResult>,
+    gradle: impl Fn() -> &'a dyn upd::registry::Registry,
+    for_lock_check: impl FnOnce() -> LockRegistries<'a>,
     cache: &Arc<std::sync::Mutex<Cache>>,
     cache_enabled: bool,
     file_cooldowns: &HashMap<PathBuf, Option<CooldownPolicy>>,
@@ -4198,109 +4091,7 @@ async fn run_interactive_update(
             eprintln!("{}", format!("Scanning: {}", display_path(path)).cyan());
         }
 
-        let result = match file_type {
-            FileType::Requirements => {
-                requirements_updater
-                    .update(path, pypi.as_ref(), dry_run_options.clone())
-                    .await
-            }
-            FileType::PyProject => {
-                pyproject_updater
-                    .update(path, pypi.as_ref(), dry_run_options.clone())
-                    .await
-            }
-            FileType::PackageJson => {
-                package_json_updater
-                    .update(path, npm.as_ref(), dry_run_options.clone())
-                    .await
-            }
-            FileType::DenoJson => {
-                deno_updater
-                    .update(path, npm.as_ref(), dry_run_options.clone())
-                    .await
-            }
-            FileType::PackageBlood => {
-                blood_updater
-                    .update(path, github_releases.as_ref(), dry_run_options.clone())
-                    .await
-            }
-            FileType::CargoToml => {
-                cargo_toml_updater
-                    .update(path, crates_io.as_ref(), dry_run_options.clone())
-                    .await
-            }
-            FileType::GoMod => {
-                go_mod_updater
-                    .update(path, go_proxy.as_ref(), dry_run_options.clone())
-                    .await
-            }
-            FileType::Gemfile => {
-                gemfile_updater
-                    .update(path, rubygems.as_ref(), dry_run_options.clone())
-                    .await
-            }
-            FileType::GithubActions => {
-                update_with_annotations(
-                    github_actions_updater.as_ref(),
-                    annotated_updater.as_ref(),
-                    path,
-                    github_releases.as_ref(),
-                    dry_run_options.clone(),
-                )
-                .await
-            }
-            FileType::PreCommitConfig => {
-                pre_commit_updater
-                    .update(path, github_releases.as_ref(), dry_run_options.clone())
-                    .await
-            }
-            FileType::MiseToml | FileType::ToolVersions => {
-                mise_updater
-                    .update(path, github_releases.as_ref(), dry_run_options.clone())
-                    .await
-            }
-            FileType::GradleCatalog | FileType::GradleScript | FileType::GradleWrapper => {
-                GradleUpdater::new()
-                    .update(path, gradle.as_ref(), dry_run_options.clone())
-                    .await
-            }
-            FileType::Csproj => {
-                csproj_updater
-                    .update(path, nuget.as_ref(), dry_run_options.clone())
-                    .await
-            }
-            FileType::TerraformTf => {
-                terraform_updater
-                    .update(path, terraform.as_ref(), dry_run_options.clone())
-                    .await
-            }
-            FileType::Dockerfile => {
-                update_with_annotations(
-                    docker_updater.as_ref(),
-                    annotated_updater.as_ref(),
-                    path,
-                    docker.as_ref(),
-                    dry_run_options.clone(),
-                )
-                .await
-            }
-            FileType::DockerCompose => {
-                docker_updater
-                    .update(path, docker.as_ref(), dry_run_options.clone())
-                    .await
-            }
-            FileType::FlakeLock => {
-                FlakeLockUpdater::new()
-                    .update(path, github_releases.as_ref(), dry_run_options.clone())
-                    .await
-            }
-            FileType::Annotated => {
-                annotated_updater
-                    .update(path, pypi.as_ref(), dry_run_options.clone())
-                    .await
-            }
-        };
-
+        let result = update_file(path, *file_type, dry_run_options).await;
         match result {
             Ok(file_result) => {
                 for line in format_scan_diagnostics(path, &file_result) {
@@ -4594,17 +4385,12 @@ async fn run_interactive_update(
                 anyhow::bail!("expected one Gradle wrapper update");
             }
             let edit = &updates[0];
-            GradleUpdater::rewrite_wrapper(
-                &content,
-                edit.old_version,
-                edit.new_version,
-                gradle.as_ref(),
-            )
-            .await
-            .map(|content| AppliedVersionUpdates {
-                content,
-                applied: vec![true],
-            })
+            GradleUpdater::rewrite_wrapper(&content, edit.old_version, edit.new_version, gradle())
+                .await
+                .map(|content| AppliedVersionUpdates {
+                    content,
+                    applied: vec![true],
+                })
         } else if scanned_file.file_type == FileType::FlakeLock {
             // A lock records a hash only Nix computes, so the approved inputs
             // are moved by Nix and checked against the scanned commits.
@@ -4767,7 +4553,7 @@ async fn run_interactive_update(
         let (lock_failures, mut errors, _nested) = report_lock_refreshes(refreshes, !cli.quiet);
         if !lock_gates.is_empty() {
             keep_configured_pins(&mut lock_gates, cli, file_configs)?;
-            let registries = lock_registries(pypi, npm, crates_io, rubygems);
+            let registries = for_lock_check();
             let check = check_refreshed_lockfiles(lock_gates, registries, cli.verbose).await;
             print_lock_cooldown(&check, !cli.quiet);
             errors.extend(check.errors.into_iter().map(|(_, error)| error));
