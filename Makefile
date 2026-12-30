@@ -39,6 +39,11 @@ release-target:
 	@test -n "$(TARGET)" || { echo "usage: make release-target TARGET=<triple>" >&2; exit 2; }
 	cargo build --release --locked --target $(TARGET)
 
+.PHONY: macos-release-binary
+# Maturin packages the native CLI. Reuse those bytes for the standalone archive.
+macos-release-binary:
+	python3 scripts/macos-release-binary.py "$(TARGET)" "$(RELEASE_TAG)"
+
 # Add the formatter and linter to the active toolchain.
 rust-components:
 	rustup component add rustfmt clippy
