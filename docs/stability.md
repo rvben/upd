@@ -104,7 +104,10 @@ the manifest already admits the fixed version but the lockfile still
 resolves the vulnerable one, there is no package to name and `upd` runs
 `cargo update --workspace` or plain `bundle lock` instead. Both re-lock
 the whole manifest and keep every locked version the manifest still
-admits, the same scope as `uv lock`.
+admits, the same scope as `uv lock`. The `Cargo.lock` of a nested workspace,
+such as `fuzz/Cargo.lock`, is synced after the root's with `cargo update
+--workspace` too, so it changes only where a raised requirement rules out
+the release it holds.
 
 `cargo update -p` prefers the releases that stay locked for other crates, so
 it can also move a crate `upd` did not touch to an older release of a

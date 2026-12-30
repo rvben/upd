@@ -9,19 +9,15 @@
 //! upd's ordinary lockfile regeneration is entirely manifest-driven: a
 //! lockfile is only regenerated when the manifest that owns it was itself
 //! rewritten. `fuzz/Cargo.lock` never qualifies, so it goes stale the moment
-//! the root's lockfile does not match it any more. This module finds nested
-//! workspaces like it and re-resolves only the packages upd just changed at
-//! the root, the same targeted `cargo update -p` upd already prefers over a
-//! full refresh.
+//! a raised root requirement rules out a release it holds. This module finds
+//! nested workspaces like it and has cargo replace those releases only.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use colored::Colorize;
 
-use crate::cargo_lock::undo_downgrades;
-use crate::lockfile::tool_available;
-use crate::lockgate::condense;
+use crate::lockfile::{LockfileType, regenerate_at_lockfile};
+use crate::lockgate::{GateReport, RefreshGate, ReleaseAgeGate, condense};
 
 /// Directories a nested-workspace walk never descends into: build output
 /// and dependency-installation trees can hold vendored `Cargo.toml` files
@@ -164,82 +160,76 @@ pub fn discover_nested_cargo_workspaces(workspace_root: &Path) -> Vec<NestedCarg
     found
 }
 
-/// Re-sync every nested Cargo workspace under `workspace_root` by moving only
-/// `changed` package names in that workspace's own `Cargo.lock` - the same
-/// targeted `cargo update -p` upd already prefers for the root lockfile
-/// itself, rather than a full refresh, so pins the root change never touched
-/// stay put.
+/// Re-sync every nested Cargo workspace under `workspace_root` after the root
+/// lockfile was refreshed.
 ///
-/// A nested workspace whose `cargo update` cargo refuses (typically because a
-/// changed package never reached that workspace's own dependency graph, for
-/// example it was only ever a dev-dependency at the root) is reported
-/// `Blocked` with cargo's own reason. It is never a hard failure; the caller
-/// decides what a blocked nested sync means for the run's outcome.
+/// `cargo update --workspace` keeps every locked release the manifests still
+/// admit. Naming the crates the root refresh was for would not do: a nested
+/// lockfile can lack such a crate, which cargo refuses, or have a second
+/// release of it that only the nested workspace uses and that must stay.
+///
+/// A nested workspace whose `cargo update` cargo refuses (for example because
+/// its own requirements conflict with the raised one) is reported `Blocked`
+/// with cargo's own reason. It is never a hard failure; the caller decides
+/// what a blocked nested sync means for the run's outcome.
+///
+/// The root's cooldown `gate` covers the nested lockfiles too. Each one synced
+/// under it comes with a report, by which the caller holds back the releases
+/// that are too young.
 pub fn sync_nested_cargo_workspaces(
     workspace_root: &Path,
-    changed: &[String],
+    gate: Option<ReleaseAgeGate>,
     verbose: bool,
-) -> Vec<NestedLockSync> {
-    if changed.is_empty() {
-        return Vec::new();
-    }
-    discover_nested_cargo_workspaces(workspace_root)
+) -> (Vec<NestedLockSync>, Vec<GateReport>) {
+    let (syncs, gates): (Vec<_>, Vec<_>) = discover_nested_cargo_workspaces(workspace_root)
         .into_iter()
-        .map(|nested| sync_one(nested, changed, verbose))
-        .collect()
+        .map(|nested| sync_one(nested, gate, verbose))
+        .unzip();
+    (syncs, gates.into_iter().flatten().collect())
 }
 
-fn sync_one(nested: NestedCargoWorkspace, changed: &[String], verbose: bool) -> NestedLockSync {
-    let dir = nested.manifest.parent().unwrap_or_else(|| Path::new("."));
-    let mut args = vec!["update".to_string()];
-    for name in changed {
-        args.push("-p".to_string());
-        args.push(name.clone());
-    }
-
-    if !tool_available("cargo") {
-        return NestedLockSync {
-            manifest: nested.manifest,
-            lockfile: nested.lockfile,
-            status: NestedSyncStatus::Blocked("cargo is not available on PATH".to_string()),
-        };
-    }
-
+fn sync_one(
+    nested: NestedCargoWorkspace,
+    gate: Option<ReleaseAgeGate>,
+    verbose: bool,
+) -> (NestedLockSync, Option<GateReport>) {
     if verbose {
         println!(
             "{}",
             format!(
-                "Re-syncing nested workspace {} with `cargo {}`...",
+                "Re-syncing nested workspace {}...",
                 crate::path_display::display_path(&nested.lockfile),
-                args.join(" "),
             )
             .cyan()
         );
     }
 
-    let before = std::fs::read(&nested.lockfile).ok();
-    let status = match Command::new("cargo").args(&args).current_dir(dir).output() {
-        Ok(output) if output.status.success() => {
-            let undone = before.map_or(Ok(()), |before| {
-                undo_downgrades(&nested.lockfile, &before, &[], verbose)
-            });
-            undone.map_or_else(NestedSyncStatus::Blocked, |()| NestedSyncStatus::Synced)
-        }
-        Ok(output) => NestedSyncStatus::Blocked(condense(&String::from_utf8_lossy(&output.stderr))),
-        Err(e) => NestedSyncStatus::Blocked(format!("could not run `cargo update`: {e}")),
+    let relock = regenerate_at_lockfile(
+        &nested.manifest,
+        LockfileType::CargoLock,
+        nested.lockfile.clone(),
+        &[],
+        &[],
+        gate.map(RefreshGate::Keep),
+        verbose,
+    );
+    let status = match relock.outcome.error_message() {
+        None => NestedSyncStatus::Synced,
+        Some(message) => NestedSyncStatus::Blocked(condense(&message)),
     };
-
-    NestedLockSync {
+    let sync = NestedLockSync {
         manifest: nested.manifest,
         lockfile: nested.lockfile,
         status,
-    }
+    };
+    (sync, relock.gate)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+    use std::process::Command;
     use tempfile::tempdir;
 
     fn write(path: &Path, body: &str) {
@@ -323,16 +313,6 @@ mod tests {
         let found = discover_nested_cargo_workspaces(dir.path());
 
         assert!(found.is_empty(), "{found:?}");
-    }
-
-    #[test]
-    fn no_changed_packages_means_no_sync_attempted() {
-        let dir = tempdir().unwrap();
-        fuzz_layout(dir.path());
-
-        let synced = sync_nested_cargo_workspaces(dir.path(), &[], false);
-
-        assert!(synced.is_empty());
     }
 
     fn run_cargo(args: &[&str], dir: &Path) {
@@ -428,7 +408,7 @@ mod tests {
             "fuzz/Cargo.lock must be stale here, or the rest of this test proves nothing"
         );
 
-        let synced = sync_nested_cargo_workspaces(root, &["shared".to_string()], false);
+        let (synced, _) = sync_nested_cargo_workspaces(root, None, false);
 
         assert_eq!(synced.len(), 1, "{synced:?}");
         assert!(!synced[0].is_blocked(), "{synced:?}");

@@ -69,9 +69,9 @@ async fn mount_crates_latest(server: &wiremock::MockServer, name: &str, version:
         .await;
 }
 
-/// Both the root refresh and the nested-workspace sync run `cargo update -p
-/// dupcrate` (in their own directory); this fake answers that call the same
-/// way everywhere it runs and records every invocation so the test can
+/// The root refresh runs `cargo update -p dupcrate` and the nested-workspace
+/// sync `cargo update --workspace`, each in its own directory; this fake
+/// answers both the same way and records every invocation so the test can
 /// assert the nested one happened.
 const FAKE_CARGO: &str = r#"#!/bin/sh
 case "$1" in
@@ -79,7 +79,7 @@ case "$1" in
 esac
 echo "$PWD $*" >> "$FAKE_LOG"
 case "$*" in
-  'update -p dupcrate')
+  'update -p dupcrate' | 'update --workspace')
     cat > Cargo.lock <<'LOCK'
 version = 4
 
@@ -108,7 +108,7 @@ const FUZZ_CARGO_LOCK: &str = "version = 4\n\n[[package]]\nname = \"t-fuzz\"\nve
 /// A root manifest bump that upd applies and relocks reaches a nested
 /// cargo-fuzz-style workspace too: `nested_lockfiles` in the JSON report
 /// names `fuzz/Cargo.toml` as synced, and the fake `cargo` log proves
-/// `cargo update -p dupcrate` actually ran a second time inside `fuzz/`.
+/// `cargo update --workspace` actually ran inside `fuzz/`.
 #[tokio::test]
 async fn a_root_bump_syncs_the_nested_fuzz_workspace_and_reports_it() {
     let server = wiremock::MockServer::start().await;
@@ -172,15 +172,15 @@ async fn a_root_bump_syncs_the_nested_fuzz_workspace_and_reports_it() {
     assert!(nested[0]["reason"].is_null(), "{nested:?}");
 
     let invocations = fs::read_to_string(&log).unwrap();
-    assert_eq!(
-        invocations.matches("update -p dupcrate").count(),
-        2,
-        "expected one `cargo update -p dupcrate` for the root lockfile and one for the \
-         nested fuzz workspace: {invocations}"
-    );
+    let updates: Vec<&str> = invocations
+        .lines()
+        .filter(|line| line.contains(" update "))
+        .collect();
+    assert_eq!(updates.len(), 2, "{invocations}");
+    assert!(updates[0].ends_with(" update -p dupcrate"), "{invocations}");
     assert!(
-        invocations.contains("/fuzz "),
-        "the second invocation must have run inside fuzz/: {invocations}"
+        updates[1].ends_with("/fuzz update --workspace"),
+        "{invocations}"
     );
 }
 

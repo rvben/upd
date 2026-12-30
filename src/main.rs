@@ -1334,8 +1334,9 @@ struct LockRefresh {
     outcomes: Vec<RegenOutcome>,
     /// Present when a refresh failed and the group was put back.
     rollback: Option<Rollback>,
-    /// How far the group's refreshes kept to the cooldown; empty when the
-    /// group was put back, since nothing they wrote is left on disk.
+    /// How far the group's refreshes kept to the cooldown, nested workspaces
+    /// included; empty when the group was put back, since nothing they wrote
+    /// is left on disk.
     gates: Vec<GateReport>,
     /// Nested Cargo workspaces (the cargo-fuzz layout) re-synced after a
     /// successful Cargo refresh in this group; empty for every other
@@ -1425,7 +1426,9 @@ fn refresh_lock_groups(
         // depends on transitively actually landed; a rolled-back group left
         // nothing on disk for it to catch up to.
         let nested = if rollback.is_none() && group.lockfiles.contains(&LockfileType::CargoLock) {
-            sync_nested_cargo_workspaces(&group.dir, &changed, verbose)
+            let (nested, nested_gates) = sync_nested_cargo_workspaces(&group.dir, gate, verbose);
+            gates.extend(nested_gates);
+            nested
         } else {
             Vec::new()
         };

@@ -40,6 +40,24 @@ const REGISTRY: &[(&str, &[Release])] = &[
     ("winlink", &[("0.2.1", &[], None)]),
     ("wincore", &[("1.0.0", &[], Some("win"))]),
     ("randsys", &[("0.2.0", &[], None), ("0.3.0", &[], None)]),
+    (
+        "twolines",
+        &[
+            ("1.0.0", &[], None),
+            ("1.0.1", &[], None),
+            ("2.0.0", &[], None),
+            ("2.0.1", &[], None),
+        ],
+    ),
+    (
+        "threelines",
+        &[
+            ("1.0.0", &[], None),
+            ("2.0.0", &[], None),
+            ("2.0.1", &[], None),
+            ("3.0.0", &[], None),
+        ],
+    ),
     ("strict-old", &[("1.0.0", &[("winsys", "^0.52")], None)]),
     (
         "strict-old-rand",
@@ -141,6 +159,44 @@ impl Project {
         project.write_manifest("", "t", dependencies);
         project.lock_at("", package, version);
         project
+    }
+
+    /// A workspace without a package of its own, with `tables` in its manifest
+    /// and the package in `t`.
+    fn with_member(tables: &str, dependency: &str) -> Self {
+        let project = Self::new();
+        let sources = project.root.join("t/src");
+        fs::create_dir_all(&sources).unwrap();
+        fs::write(sources.join("lib.rs"), "").unwrap();
+        fs::write(
+            project.root.join("Cargo.toml"),
+            format!("[workspace]\nmembers = [\"t\"]\nresolver = \"2\"\n{tables}"),
+        )
+        .unwrap();
+        fs::write(
+            project.root.join("t/Cargo.toml"),
+            format!(
+                "[package]\nname = \"t\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n{dependency}\n"
+            ),
+        )
+        .unwrap();
+        project.cargo("", &["generate-lockfile"]);
+        project
+    }
+
+    /// A workspace of its own in `dir` that uses this project's package and
+    /// `dependencies`, its lockfile holding `package` at `version`.
+    fn nest(&self, dir: &str, dependencies: &[(&str, &str)], package: &str, version: &str) {
+        let sources = self.root.join(dir).join("src");
+        fs::create_dir_all(&sources).unwrap();
+        fs::write(sources.join("lib.rs"), "").unwrap();
+        self.write_manifest(dir, "t-nested", dependencies);
+        let path = match self.root.join("t").exists() {
+            true => "../t",
+            false => "..",
+        };
+        self.require(dir, &format!("t = {{ path = \"{path}\" }}"));
+        self.lock_at(dir, package, version);
     }
 
     /// Add `dependency`, a line of TOML, to the manifest in `dir`.
@@ -259,10 +315,15 @@ impl Project {
     }
 
     async fn refresh(&self, extra: &[&str], young: Option<(&str, &str)>) -> Value {
-        let mut args = vec!["--apply", "--lock", "--no-cache", "--format", "json"];
-        args.extend(extra);
+        let mut args = extra.to_vec();
         args.push("Cargo.toml");
-        self.upd(&args, young, None).await
+        self.refresh_for(&args, young).await
+    }
+
+    async fn refresh_for(&self, args: &[&str], young: Option<(&str, &str)>) -> Value {
+        let mut all = vec!["--apply", "--lock", "--no-cache", "--format", "json"];
+        all.extend(args);
+        self.upd(&all, young, None).await
     }
 
     async fn fix_audit(&self, advisory: Advisory) -> Value {
@@ -597,15 +658,8 @@ async fn a_move_cargo_insists_on_stays_and_costs_no_other_crate_its_release() {
 #[tokio::test]
 async fn a_nested_workspace_changes_only_the_crate_the_refresh_is_for() {
     let project = Project::locked(&[("runtime", "1.54")], "runtime", "1.55.0");
-    fs::create_dir_all(project.root.join("fuzz/src")).unwrap();
-    fs::write(project.root.join("fuzz/src/lib.rs"), "").unwrap();
     let requirements = [("runtime", "1.54"), ("strict-old", "1"), ("ranged", "1")];
-    project.write_manifest("fuzz", "t-fuzz", &requirements);
-    let manifest = project.root.join("fuzz/Cargo.toml");
-    let mut content = fs::read_to_string(&manifest).unwrap();
-    content.push_str("t = { path = \"..\" }\n");
-    fs::write(&manifest, content).unwrap();
-    project.lock_at("fuzz", "runtime", "1.55.0");
+    project.nest("fuzz", &requirements, "runtime", "1.54.2");
     let before = project.lock("fuzz");
     assert_eq!(before.resolved("ranged", "winsys"), ["0.61.2"]);
 
@@ -618,5 +672,139 @@ async fn a_nested_workspace_changes_only_the_crate_the_refresh_is_for() {
     let after = project.lock("fuzz");
     assert_eq!(after.versions("runtime"), ["1.55.1"]);
     assert_eq!(after.without("runtime"), before.without("runtime"));
+    project.assert_in_sync("fuzz");
+}
+
+/// `fuzz` uses the crate on another release line than the root does, and the
+/// refresh is for the root's.
+#[tokio::test]
+async fn a_nested_workspace_keeps_its_own_release_of_the_crate_the_refresh_is_for() {
+    let project = Project::locked(&[("twolines", "2.0.0")], "twolines", "2.0.0");
+    project.nest("fuzz", &[("twolines", "1.0.0")], "twolines", "1.0.0");
+    let hold = ["update", "-p", "twolines@2.0.1", "--precise", "2.0.0"];
+    project.cargo("fuzz", &hold);
+    assert_eq!(
+        project.lock("fuzz").versions("twolines"),
+        ["1.0.0", "2.0.0"]
+    );
+
+    let report = project.refresh(&[], None).await;
+
+    assert_eq!(project.lock("").versions("twolines"), ["2.0.1"]);
+    assert_eq!(
+        project.lock("fuzz").versions("twolines"),
+        ["1.0.0", "2.0.1"],
+        "{report}"
+    );
+    project.assert_in_sync("fuzz");
+}
+
+/// The root moves off a release line below the one `fuzz` uses to one above it.
+#[tokio::test]
+async fn a_nested_workspace_keeps_its_own_release_when_the_root_leaps_over_it() {
+    let project = Project::with_member(
+        "\n[workspace.dependencies]\nthreelines = \"1.0.0\"\n",
+        "threelines = { workspace = true }",
+    );
+    project.nest("fuzz", &[("threelines", "2.0.0")], "threelines", "2.0.0");
+    assert_eq!(
+        project.lock("fuzz").versions("threelines"),
+        ["1.0.0", "2.0.0"]
+    );
+
+    let report = project.refresh(&[], None).await;
+
+    assert_eq!(project.lock("").versions("threelines"), ["3.0.0"]);
+    assert_eq!(
+        project.lock("fuzz").versions("threelines"),
+        ["2.0.0", "3.0.0"],
+        "{report}"
+    );
+    project.assert_in_sync("fuzz");
+}
+
+#[tokio::test]
+async fn a_nested_workspace_follows_a_requirement_only_a_member_has() {
+    let project = Project::with_member("", "twolines = \"2.0.0\"");
+    let hold = ["update", "-p", "twolines@2.0.1", "--precise", "2.0.0"];
+    project.cargo("", &hold);
+    project.nest("fuzz", &[("twolines", "1.0.0")], "twolines", "1.0.0");
+    project.cargo("fuzz", &hold);
+    assert_eq!(
+        project.lock("fuzz").versions("twolines"),
+        ["1.0.0", "2.0.0"]
+    );
+
+    let report = project.refresh_for(&["t/Cargo.toml"], None).await;
+
+    assert_eq!(project.lock("").versions("twolines"), ["2.0.1"]);
+    assert_eq!(
+        project.lock("fuzz").versions("twolines"),
+        ["1.0.0", "2.0.1"],
+        "{report}"
+    );
+    project.assert_in_sync("fuzz");
+}
+
+#[tokio::test]
+async fn a_nested_workspace_without_the_crate_the_refresh_is_for_is_in_sync() {
+    let project = Project::new();
+    project.write_manifest("", "t", &[]);
+    project.require("", "\n[dev-dependencies]\nruntime = \"1.54\"");
+    project.lock_at("", "runtime", "1.54.2");
+    project.nest("fuzz", &[("ranged", "1")], "ranged", "1.0.0");
+    let before = project.lock("fuzz");
+    assert!(before.versions("runtime").is_empty());
+
+    let report = project.refresh(&[], None).await;
+
+    assert_eq!(project.lock("").versions("runtime"), ["1.55.1"]);
+    assert_eq!(
+        report["nested_lockfiles"][0]["status"], "synced",
+        "{report}"
+    );
+    assert_eq!(project.lock("fuzz").0, before.0);
+}
+
+#[tokio::test]
+async fn a_nested_workspace_keeps_a_release_the_raised_requirement_admits() {
+    let project = Project::locked(&[("runtime", "1.54")], "runtime", "1.54.2");
+    project.nest("fuzz", &[("runtime", "1.54")], "runtime", "1.55.0");
+    let before = project.lock("fuzz");
+
+    let report = project.refresh(&[], None).await;
+
+    assert_eq!(project.lock("").versions("runtime"), ["1.55.1"]);
+    assert_eq!(
+        report["nested_lockfiles"][0]["status"], "synced",
+        "{report}"
+    );
+    assert_eq!(project.lock("fuzz").0, before.0);
+    project.assert_in_sync("fuzz");
+}
+
+#[tokio::test]
+async fn a_nested_workspace_keeps_to_the_cooldown() {
+    let project = Project::locked(&[("runtime", "1.54")], "runtime", "1.54.2");
+    let requirements = [("strict-old", "1"), ("ranged", "1"), ("needs-runtime", "1")];
+    project.nest("fuzz", &requirements, "runtime", "1.54.2");
+    let before = project.lock("fuzz");
+    assert_eq!(before.resolved("ranged", "winsys"), ["0.61.2"]);
+
+    let report = project
+        .refresh(&["--min-age", "7d"], Some(("runtime", "1.55.1")))
+        .await;
+
+    assert_eq!(project.lock("").versions("runtime"), ["1.55.0"]);
+    let after = project.lock("fuzz");
+    assert_eq!(after.versions("runtime"), ["1.55.0"], "{report}");
+    assert_eq!(after.without("runtime"), before.without("runtime"));
+    let held: Vec<&str> = report["lockfile_holds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hold| hold["lockfile"].as_str().unwrap())
+        .collect();
+    assert_eq!(held, ["Cargo.lock", "fuzz/Cargo.lock"], "{report}");
     project.assert_in_sync("fuzz");
 }

@@ -453,7 +453,9 @@ without one and what it locked is checked as below.
 
 For Cargo, each crates.io entry the refresh introduced inside the cooldown is
 held at the newest compatible release outside it, never below what the
-lockfile held before. A version floor upd writes to `Cargo.lock` with
+lockfile held before. The `Cargo.lock` of a nested workspace that `upd` syncs
+after the root's, such as `fuzz/Cargo.lock`, is held the same way, under the
+root's cooldown. A version floor upd writes to `Cargo.lock` with
 `cargo update --precise` is checked the same way: a companion crate it locked
 inside the cooldown is held, and the floor itself never is, since it is the
 release the run chose. A crate `[pin]` sets to an exact version is a floor in

@@ -1955,8 +1955,8 @@ mod tests {
             ("gitlab/plan.rs", 3),
             // tool_command itself, the one lockfile tool spawn
             ("lockfile.rs", 1),
-            // cargo metadata and cargo update for nested Cargo lockfiles
-            ("nested_lock.rs", 3),
+            // cargo in the tests for nested Cargo lockfiles
+            ("nested_lock.rs", 2),
             // docker credential helpers
             ("registry/docker_credentials.rs", 2),
             // gh auth token
