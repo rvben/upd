@@ -6,6 +6,10 @@ solves the same problem.
 
 **Snapshot date:** 2026-08-28. **upd version:** 0.8.3.
 
+**2026-12-30 supplement**. The mise rows and [local npm benchmark](#local-npm-benchmark)
+compare mise 2026.12.22 with upd 0.19.1. The other rows and live registry
+measurements retain their August versions.
+
 The versions below are part of the comparison. Features added after those
 versions are not represented until this page is refreshed.
 
@@ -53,6 +57,7 @@ extra workflow, not dependency checking.
 
 | Tool | Version | Primary job | Manifest constraints | Lockfiles and transitive dependencies | `pyproject.toml` / `uv.lock` | pre-commit / `prek.toml` | GitHub Actions versions / SHAs | Other ecosystems |
 |---|---:|---|---|---|---|---|---|---|
+| [mise deps upgrade](https://github.com/jdx/mise/blob/v2026.12.22/docs/cli/deps/upgrade.md) | 2026.12.22 | Provider-based dependency upgrades | Provider-specific `--bump` raises direct requirements | Embedded aube resolves JS locks and transitives. Other providers can delegate to package managers | uv and Poetry providers | No dedicated provider listed | Uses arbitre for workflow refs and gh-actions-lock for existing locks | Cargo, Go, Ruby, npm, Composer, NuGet, Maven, Gradle, Docker, Kubernetes, Helm, Terraform, Nix, pip, submodules |
 | **upd** | 0.8.3 | Local multi-ecosystem checker and updater | Native; format-preserving lower-bound and pin updates | Delegates lock refresh; reads supported locks for transitive security audit and fixes | Native manifest / audit + delegated refresh | Native / out of scope | Native tags and verified SHA comments | npm, Cargo, Go, RubyGems, NuGet, Terraform, Mise/asdf, annotated pins |
 | [Renovate](https://github.com/renovatebot/renovate/tree/44.49.0) | 44.49.0 | Repository automation and update PRs | Native across many managers | Native lock maintenance, including transitive lock updates | Native PEP 621, Poetry, and uv managers | Native beta manager / out of scope | Native tags and digest pinning | Broad package, container, infrastructure, and CI coverage |
 | [uv](https://github.com/astral-sh/uv/tree/0.12.7) | 0.12.7 | Python package and project manager | Native project dependency management; ordinary lock upgrades stay within constraints | Native universal resolution and `uv.lock` updates | Native / native | Out of scope | Out of scope | Python only |
@@ -90,6 +95,7 @@ ordinary latest-version update pass.
 
 | Tool | Preview or check-only | Applies locally | Interactive | Configuration and filtering | CI / automation | Runtime and installation | Parallelism or performance focus |
 |---|---|---|---|---|---|---|---|
+| mise deps upgrade | `--dry-run` previews plans or prints commands. JSON for planners and `--bump` | Default | No prompt in the npm workload | `mise.toml`, provider, package, exclusions, allowed versions and release age vary by provider | `--pr` for GitHub, GitLab, Forgejo and Gitea | mise with experimental features enabled, plus provider tools where needed | Embedded JS resolver |
 | **upd** | Dry-run by default; `--check`; JSON | `--apply`; optional `--lock` | `--interactive` | `.updrc.toml`; path, ecosystem, package, bump, age, ignore, and pin filters | Stable exit codes, JSON/SARIF, pre-commit hook, rolling GitHub PR and GitLab MR workflows | Rust binary; crates.io, PyPI wheel, or release binary | Eight files concurrently, parallel registry work, 24-hour version cache |
 | Renovate | Dry-run modes and dependency dashboard | Branches/commits through its repository workflow | Dashboard approval rather than terminal UI | Extensive repository/global configuration, presets, schedules, and package rules | Core use case: hosted or self-hosted update automation | Node.js CLI, container, or hosted app | Concurrent extraction/lookups; optimized for repository automation rather than one local edit |
 | uv | `uv lock --check`; dry-run options on applicable commands | Project, lockfile, and environment operations | No dependency-by-dependency upgrade UI | `pyproject.toml`, `uv.toml`, CLI selectors, indexes, constraints | CI-friendly lock and sync checks | Rust binary, installer, package managers, or PyPI | Explicit performance focus, parallel downloads, resolver and artifact caches |
@@ -118,10 +124,39 @@ The committed harness lives in [`benchmarks/`](../benchmarks/README.md). Before
 timing, it rejects outputs that do not perform every intended update or leave
 parseable files. It then restores every fixture before every measured command,
 pins tool versions, uses non-interactive commands, and records raw Hyperfine
-JSON. Registry and GitHub requests are live, so the numbers are a reproducible
-procedure and a dated observation rather than a permanent speed guarantee.
+JSON. The August benchmarks use live registries and GitHub. The December
+comparison uses a local registry and starts each run with empty caches.
+
+### Local npm benchmark
+
+On 2026-12-30, both tools found all six exact pins and updated all six in
+`package.json` and `package-lock.json`. The preview left both files unchanged.
+For this workload, mise required an existing lockfile and refreshed it through
+embedded aube. We used `upd --apply --lock` to include npm's lockfile work.
+Plain `upd --apply` edits only the manifest and has no equivalent in this
+mise npm comparison.
+
+The [mise command reference](https://github.com/jdx/mise/blob/v2026.12.22/docs/cli/deps/upgrade.md)
+describes provider-specific options for minimum release age, version ranges
+and package exclusions. It lists no equivalent to `upd audit --fix-audit`.
+This benchmark measures ordinary dependency updates only.
+
+| Task | Tool | Changes | Mean (ms) | Std. dev. (ms) | Min (ms) | Max (ms) |
+|---|---|---:|---:|---:|---:|---:|
+| Preview | upd 0.19.1 | 6 proposed | 34.70 | 4.55 | 26.33 | 40.76 |
+| Preview | mise 2026.12.22 | 6 proposed | 7.29 | 0.43 | 6.86 | 8.35 |
+| Apply with lockfile | upd 0.19.1 | 6 written | 264.59 | 30.99 | 238.00 | 335.04 |
+| Apply with lockfile | mise 2026.12.22 | 6 written | 31.09 | 2.27 | 27.52 | 35.99 |
+
+The registry ran on the same machine. These results include CLI startup and
+the resolver each tool uses. They say little about public registry latency
+or larger dependency trees. See the [commands and environment](../benchmarks/README.md#local-npm-comparison),
+[preview samples](../benchmarks/results/2026-12-30-mise/preview.json) and
+[apply samples](../benchmarks/results/2026-12-30-mise/apply.json).
 
 ### Results
+
+The following tables report the August 2026 live benchmarks.
 
 The synthetic dataset contains 18 dependency references across two files: 12
 Python requirements and 6 GitHub Actions, totaling 49 lines and 980 bytes.

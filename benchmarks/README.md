@@ -5,7 +5,37 @@ This harness supports the dated results in
 categories. A tool is included only when it can perform the same useful operation
 non-interactively on the same fixture.
 
-## Workloads
+## Local npm comparison
+
+The [mise comparison](../docs/comparison.md#local-npm-benchmark) uses a separate
+workload. Put the versions in [versions.env](versions.env) on `PATH` and run
+the following from the repository root with a fresh output directory.
+
+```bash
+python3 benchmarks/mise-npm.py /tmp/upd-npm-results
+```
+
+The December 30 run used an Apple M6 (12 cores), Darwin 27.3.0 arm64,
+Python 3.15.1, Node 22.23.4, npm 10.9.9, Hyperfine 2.0.0, upd 0.19.1
+and mise 2026.12.22 with `MISE_EXPERIMENTAL=1`. The harness serves six
+synthetic packages on loopback. Each has two versions, 1.0.0 and 1.1.0,
+and no dependencies. npm creates the starting v3 lockfile for six 1.0.0 pins.
+No tarballs are served or installed.
+
+| Operation | upd | mise |
+|---|---|---|
+| Preview | `upd --no-cache --output json package.json` | `mise deps upgrade npm --bump --dry-run --json` |
+| Apply and resolve | `upd --no-cache --apply --lock package.json` | `mise deps upgrade npm --bump` |
+
+Before timing, the script verifies each proposed version and the manifest
+and lockfile contents. Hyperfine restores both input files before every run
+and checks the resulting files against that tool's verified output afterward.
+Each command gets two warmups and ten measured runs. Every run starts with
+a fresh home and empty tool caches. The harness requires a registry request
+for every package on every run. The preview wrapper requires exit code 1
+from upd when changes are available.
+
+## Live registry workloads
 
 The committed dataset is two synthetic files totaling 49 lines and 980 bytes.
 Keeping the fixtures small makes the workload primarily a measure of registry
