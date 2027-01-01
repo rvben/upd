@@ -24,14 +24,6 @@ repos:
         types: [rust]
         pass_filenames: false
 
-      - id: cargo-test
-        name: cargo test
-        entry: env UPD_CACHE_DIR=/tmp/upd-precommit-cache cargo test --lib -- --test-threads=1
-        language: system
-        types: [rust]
-        pass_filenames: false
-        stages: [pre-commit]
-
   # General file quality checks
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v6.0.0
@@ -58,13 +50,14 @@ repos:
       - id: rumdl
         exclude: ^CHANGELOG\.md$
 
-  # Pre-push gate: exactly what CI's test job runs, on every push, so a push
-  # to main is checked before it lands rather than after.
+  # Pre-push gate: the quick checks only. CI runs the test suite on every push
+  # to main and on every pull request, and a release publishes only after it
+  # passes.
   - repo: local
     hooks:
-      - id: make-ci
-        name: make ci
-        entry: make ci
+      - id: make-pre-push
+        name: make pre-push
+        entry: make pre-push
         language: system
         always_run: true
         pass_filenames: false

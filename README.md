@@ -452,7 +452,10 @@ make lint
 # Format
 make fmt
 
-# All checks
+# Quick checks, as the pre-push hook runs them
+make pre-push
+
+# All checks, tests included, as CI runs them
 make check
 ```
 

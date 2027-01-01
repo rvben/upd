@@ -1,6 +1,6 @@
 //! The only way the suites spawn `git` or a shell script.
 //!
-//! The suite runs as a pre-push hook, and a hook in a linked worktree
+//! A Git hook can run the suite, and a hook in a linked worktree
 //! inherits `GIT_DIR`, `GIT_WORK_TREE` and `GIT_INDEX_FILE` for that worktree.
 //! A git command meant for a fixture directory, run directly or from a
 //! script, would act on the developer's repository instead: `git init`

@@ -89,8 +89,8 @@ fn a_hook_environment_does_not_reach_the_hook_repository() {
     fs::write(repo.join(".git/config"), &before).unwrap();
 
     // The real path: a test process that inherits the hook environment, as
-    // every test does under the pre-push hook. Re-run this binary with only
-    // the probe selected.
+    // every test does when a Git hook runs the suite. Re-run this binary with
+    // only the probe selected.
     let isolated = root.path().join("isolated");
     fs::create_dir(&isolated).unwrap();
     let probe = Command::new(std::env::current_exe().unwrap())

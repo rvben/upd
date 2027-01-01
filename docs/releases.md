@@ -6,7 +6,7 @@ release-derived integration pins.
 
 ## Create a release
 
-Start from a clean, up-to-date `main` branch and run:
+Start from a clean, up-to-date `main` branch whose CI run passed, and run:
 
 ```bash
 vership preflight
@@ -14,14 +14,15 @@ vership bump patch # or minor/major
 tarry cmd --timeout 20m -- vership verify
 ```
 
-Vership runs `make check`, synchronizes package versions, updates the changelog,
-creates the Conventional Commit release commit and tag, and pushes both. Use
-`vership release` only when the on-disk version was intentionally set in
-advance. The tag starts the release workflow.
+Vership runs `make pre-push` (release pins, formatting and lint), synchronizes
+package versions, updates the changelog, creates the Conventional Commit release
+commit and tag, and pushes both. Use `vership release` only when the on-disk
+version was intentionally set in advance. The tag starts the release workflow.
 
-The workflow validates that the tag matches the package version, builds and
-attests every platform archive, publishes crates.io, PyPI, and the GitHub
-release, and verifies the release artifacts. It then generates
+The workflow validates that the tag matches the package version, runs
+`make check`, builds and attests every platform archive, publishes crates.io,
+PyPI, and the GitHub release, and verifies the release artifacts. Nothing is
+published when the test suite fails. It then generates
 `release-pins.json` from the exact archive bytes and checksum sidecars. After
 the generated tree passes `make check` and workflow validation, the release bot
 opens a pull request updating the manifest, GitLab component, and documentation.

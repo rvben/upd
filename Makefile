@@ -1,7 +1,7 @@
 # The minimum supported Rust version, as a rustup toolchain name.
 MSRV = $(shell sed -n 's/^rust-version = "\(.*\)"$$/\1/p' Cargo.toml)
 
-.PHONY: build check-targets msrv test-tools rust-components target-toolchain release release-target test test-verbose lint lint-actions fmt fmt-check release-pins-check check ci clean run run-release install release-patch release-minor release-major
+.PHONY: build check-targets msrv test-tools rust-components target-toolchain release release-target test test-verbose lint lint-actions fmt fmt-check release-pins-check pre-push check ci clean run run-release install release-patch release-minor release-major
 
 # Build debug binary
 build:
@@ -85,9 +85,13 @@ release-pins-check:
 	python3 scripts/sync-release-pins.py --check
 	python3 -m unittest discover -s scripts/tests -p 'test_*.py'
 
+# The quick checks: what the pre-push hook and Vership run locally. The test
+# suite runs in CI.
+pre-push: release-pins-check fmt-check lint
+
 # Everything CI's test job runs, in the order it runs them. CI invokes this
 # target rather than repeating the list, so the two cannot drift apart.
-ci: release-pins-check fmt-check lint test
+ci: pre-push test
 
 # Alias for `ci`
 check: ci

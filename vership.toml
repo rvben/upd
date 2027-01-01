@@ -5,6 +5,7 @@ branch = "main"
 unconventional = "exclude"
 
 [checks]
-lint = false
-tests = true
-test_command = "make check"
+# The release workflow runs the test suite before anything is published.
+lint = true
+lint_command = "make pre-push"
+tests = false

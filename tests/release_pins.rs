@@ -250,6 +250,72 @@ fn every_workflow_that_runs_the_test_suite_installs_its_tools() {
     );
 }
 
+/// Neither the pre-push hook nor Vership runs the test suite, so the release
+/// workflow is what keeps a commit that fails it from being published.
+#[test]
+fn every_publishing_job_waits_for_the_test_suite() {
+    let mut jobs: Vec<(&str, Vec<&str>)> = Vec::new();
+    let (_, body) = RELEASE_WORKFLOW
+        .split_once("\njobs:\n")
+        .expect("the release workflow has jobs");
+    for line in body.lines() {
+        let indent = line.len() - line.trim_start().len();
+        if indent == 2 && line.ends_with(':') {
+            jobs.push((line.trim().trim_end_matches(':'), Vec::new()));
+        } else if let Some((_, lines)) = jobs.last_mut() {
+            lines.push(line);
+        }
+    }
+    let job = |name: &str| {
+        &jobs
+            .iter()
+            .find(|(job, _)| *job == name)
+            .unwrap_or_else(|| panic!("the release workflow has a {name} job"))
+            .1
+    };
+    let waits_for = |name: &str, needed: &str| {
+        job(name)
+            .iter()
+            .find_map(|line| line.strip_prefix("    needs: "))
+            .unwrap_or_default()
+            .trim_matches(['[', ']'])
+            .split(", ")
+            .any(|need| need == needed)
+    };
+
+    assert!(
+        job("test").contains(&"        run: make check"),
+        "the test job must run the whole suite"
+    );
+    // A job that can publish asks for a write permission.
+    let publishing: Vec<&str> = jobs
+        .iter()
+        .filter(|(_, lines)| lines.iter().any(|line| line.ends_with(": write")))
+        .map(|(name, _)| *name)
+        .collect();
+    assert_eq!(
+        publishing,
+        [
+            "container-platform",
+            "container",
+            "release",
+            "synchronize-release-pins",
+        ]
+    );
+    for name in publishing {
+        assert!(
+            waits_for(name, "test") || waits_for(name, "release"),
+            "{name} must wait for the test job"
+        );
+        assert!(
+            !job(name).iter().any(|line| line.contains("always()")
+                || line.contains("failure()")
+                || line.contains("!cancelled()")),
+            "{name} must not run after a failed test job"
+        );
+    }
+}
+
 #[test]
 fn ci_and_release_jobs_install_only_the_tools_they_use() {
     for (name, workflow) in [("CI", CI_WORKFLOW), ("release", RELEASE_WORKFLOW)] {
